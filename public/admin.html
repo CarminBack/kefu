@@ -596,7 +596,7 @@
             document.getElementById('list-screen').style.display = 'none';
             document.getElementById('chat-screen').style.display = 'flex';
             const found=usersData.find(x=>x.email===email); document.getElementById('chat-title').textContent = found?.display_name || email;
-            const found=usersData.find(x=>x.email===email); if(found) document.getElementById("chat-status").value=found.status||"open";
+            const chatUser=usersData.find(x=>x.email===email); if(chatUser) document.getElementById("chat-status").value=chatUser.status||"open";
             syncViewportHeight();
             
             document.getElementById('messages-container').innerHTML = ''; // 清空
