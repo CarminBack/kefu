@@ -62,7 +62,7 @@ const IMAGE_TYPES = {
 };
 const VALID_STATUSES = ['open', 'pending', 'resolved', 'closed'];
 const ADMIN_COOKIE = 'support_admin_session';
-const ADMIN_SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7;
+const ADMIN_SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30;
 const adminSessions = new Map();
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
@@ -215,6 +215,13 @@ async function migrateDatabase() {
         updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )`);
 
+    await dbRun(`CREATE TABLE IF NOT EXISTS admin_sessions (
+        token TEXT PRIMARY KEY,
+        username TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`);
+
     // 1. Safe column additions for existing tables
     const msgCols = await getTableColumns('messages');
     let addedTgAlertSent = false;
@@ -238,6 +245,9 @@ async function migrateDatabase() {
     }
     if (!metaCols.has('display_name')) {
         await dbRun(`ALTER TABLE conversation_meta ADD COLUMN display_name TEXT`);
+    }
+    if (!metaCols.has('remark')) {
+        await dbRun(`ALTER TABLE conversation_meta ADD COLUMN remark TEXT DEFAULT ''`);
     }
     if (!metaCols.has('created_at')) {
         await dbRun(`ALTER TABLE conversation_meta ADD COLUMN created_at DATETIME`);
@@ -362,6 +372,19 @@ async function migrateDatabase() {
 
     // 9. Initialize or load persistent VAPID keys for Web Push
     await initVapidKeys();
+
+    // 10. Restore persisted admin sessions so restarts/pushes never force re-login
+    await loadPersistedAdminSessions();
+}
+
+async function loadPersistedAdminSessions() {
+    const now = Date.now();
+    await dbRun(`DELETE FROM admin_sessions WHERE expires_at <= ?`, [now]);
+    const rows = await dbAll(`SELECT token, username, expires_at FROM admin_sessions WHERE expires_at > ?`, [now]);
+    adminSessions.clear();
+    for (const row of rows) {
+        adminSessions.set(row.token, { username: row.username, expiresAt: Number(row.expires_at) });
+    }
 }
 
 async function initVapidKeys() {
@@ -693,7 +716,10 @@ function clearAdminCookie(req) {
 function cleanupAdminSessions() {
     const now = Date.now();
     for (const [token, session] of adminSessions.entries()) {
-        if (!session || session.expiresAt <= now) adminSessions.delete(token);
+        if (!session || session.expiresAt <= now) {
+            adminSessions.delete(token);
+            dbRun(`DELETE FROM admin_sessions WHERE token = ?`, [token]).catch(() => {});
+        }
     }
 }
 
@@ -760,6 +786,7 @@ async function validateConversationKey(secret) {
 function formatUserSummary(row, baseUrl) {
     const studentNumber = Number(row.student_number || 0) || parseStudentNumberFromName(row.display_name) || 0;
     const displayName = row.display_name || (studentNumber ? formatStudentName(studentNumber) : row.email);
+    const remark = String(row.remark || '').trim();
     const createdAt = toIsoTimestamp(row.created_at);
     const updatedAt = toIsoTimestamp(row.updated_at);
     const lastMessageAt = toIsoTimestamp(row.last_message_at);
@@ -768,6 +795,7 @@ function formatUserSummary(row, baseUrl) {
         email: row.email,
         student_number: studentNumber,
         display_name: displayName,
+        remark,
         status: VALID_STATUSES.includes(row.status) ? row.status : 'open',
         tags: parseTags(row.tags),
         secret: row.secret || null,
@@ -784,22 +812,43 @@ function formatUserSummary(row, baseUrl) {
     };
 }
 
+function formatLabelWithRemark(displayName, remark, fallback) {
+    const cleanRemark = String(remark || '').trim();
+    const cleanName = String(displayName || fallback || '').trim();
+    if (cleanRemark && cleanName && cleanRemark !== cleanName) {
+        return `${cleanRemark} (${cleanName})`;
+    }
+    return cleanRemark || cleanName || fallback;
+}
+
 // --- Auth Endpoints ---
-app.post(['/api/admin/login', '/support/api/admin/login'], (req, res) => {
+app.post(['/api/admin/login', '/support/api/admin/login'], async (req, res) => {
     const { username = '', password = '' } = req.body || {};
     if (!safeEqual(username, ADMIN_USERNAME) || !safeEqual(password, ADMIN_PASSWORD)) {
         return res.status(401).json({ error: '用户名或密码错误' });
     }
 
     const token = crypto.randomBytes(32).toString('base64url');
-    adminSessions.set(token, { username: ADMIN_USERNAME, expiresAt: Date.now() + ADMIN_SESSION_TTL_MS });
+    const expiresAt = Date.now() + ADMIN_SESSION_TTL_MS;
+    adminSessions.set(token, { username: ADMIN_USERNAME, expiresAt });
+    try {
+        await dbRun(
+            `INSERT OR REPLACE INTO admin_sessions (token, username, expires_at) VALUES (?, ?, ?)`,
+            [token, ADMIN_USERNAME, expiresAt]
+        );
+    } catch (err) {
+        console.error('Failed to persist admin session:', err);
+    }
     res.setHeader('Set-Cookie', adminCookie(req, token));
     res.json({ ok: true, username: ADMIN_USERNAME });
 });
 
-app.post(['/api/admin/logout', '/support/api/admin/logout'], (req, res) => {
+app.post(['/api/admin/logout', '/support/api/admin/logout'], async (req, res) => {
     const session = getAdminSession(req);
-    if (session) adminSessions.delete(session.token);
+    if (session) {
+        adminSessions.delete(session.token);
+        await dbRun(`DELETE FROM admin_sessions WHERE token = ?`, [session.token]).catch(() => {});
+    }
     res.setHeader('Set-Cookie', clearAdminCookie(req));
     res.json({ ok: true });
 });
@@ -936,6 +985,7 @@ async function usersHandler(req, res) {
                 cm.email,
                 cm.student_number,
                 cm.display_name,
+                cm.remark,
                 cm.status,
                 cm.tags,
                 cm.created_at,
@@ -1008,7 +1058,7 @@ app.put(['/api/admin/conversation/meta', '/support/api/admin/conversation/meta']
     if (!email) return res.status(400).json({ error: 'Email required' });
 
     try {
-        const existing = await dbGet(`SELECT email, student_number, display_name, status, tags FROM conversation_meta WHERE email = ?`, [email]);
+        const existing = await dbGet(`SELECT email, student_number, display_name, remark, status, tags FROM conversation_meta WHERE email = ?`, [email]);
         if (!existing) {
             return res.status(404).json({ error: '会话不存在' });
         }
@@ -1019,14 +1069,17 @@ app.put(['/api/admin/conversation/meta', '/support/api/admin/conversation/meta']
         const tags = req.body.tags !== undefined
             ? parseTags(req.body.tags)
             : parseTags(existing.tags);
+        const remark = req.body.remark !== undefined
+            ? String(req.body.remark || '').trim().slice(0, 60)
+            : String(existing.remark || '').trim();
 
         await dbRun(
-            `UPDATE conversation_meta SET status = ?, tags = ?, updated_at = CURRENT_TIMESTAMP WHERE email = ?`,
-            [status, JSON.stringify(tags), email]
+            `UPDATE conversation_meta SET status = ?, tags = ?, remark = ?, updated_at = CURRENT_TIMESTAMP WHERE email = ?`,
+            [status, JSON.stringify(tags), remark, email]
         );
 
-        broadcastToAdmins({ type: 'meta_updated', email, status, tags });
-        res.json({ ok: true, email, status, tags });
+        broadcastToAdmins({ type: 'meta_updated', email, status, tags, remark });
+        res.json({ ok: true, email, status, tags, remark });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -1287,7 +1340,7 @@ async function sendTelegramAlertForMessage(messageId, baseUrl) {
     sendingTgAlerts.add(messageId);
     try {
         const row = await dbGet(
-            `SELECT m.id, m.email, m.sender, m.content, m.is_read, m.tg_alert_sent, cm.display_name
+            `SELECT m.id, m.email, m.sender, m.content, m.is_read, m.tg_alert_sent, cm.display_name, cm.remark
              FROM messages m
              LEFT JOIN conversation_meta cm ON cm.email = m.email
              WHERE m.id = ?`,
@@ -1305,7 +1358,8 @@ async function sendTelegramAlertForMessage(messageId, baseUrl) {
         if (!claim.changes) return;
 
         const parsed = parseMessageContent(row.content);
-        const text = formatTelegramText(row.display_name, row.email, parsed);
+        const label = formatLabelWithRemark(row.display_name, row.remark, row.email);
+        const text = formatTelegramText(label, row.email, parsed);
 
         if (DISABLE_TELEGRAM) {
             if (TG_MOCK_LOG) {
@@ -1482,7 +1536,8 @@ wss.on('connection', (ws, req) => {
                     });
 
                     // Send immediate Web Push to subscribed admin devices (works in background/closed browser).
-                    notifyAdminPushForMessage(targetEmail, userMeta?.display_name || targetEmail, content);
+                    const pushLabel = formatLabelWithRemark(userMeta?.display_name, userMeta?.remark, targetEmail);
+                    notifyAdminPushForMessage(targetEmail, pushLabel, content);
 
                     // Notify Telegram only if unseen for 3 full minutes.
                     scheduleDelayedTelegramAlert(inserted.lastID, baseUrl);

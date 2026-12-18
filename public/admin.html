@@ -67,13 +67,29 @@
             position: fixed;
             inset: 0;
             z-index: 200;
-            display: flex;
+            display: none;
             align-items: center;
             justify-content: center;
             padding: 20px;
             background:
                 radial-gradient(600px 300px at 50% -80px, rgba(94, 106, 210, 0.14), transparent 70%),
                 var(--bg-canvas);
+        }
+        #login-screen.visible {
+            display: flex;
+        }
+
+        .student-sub-badge {
+            display: inline-flex;
+            align-items: center;
+            padding: 1px 6px;
+            border-radius: 6px;
+            font-size: 11px;
+            font-weight: 500;
+            background: var(--bg-subtle);
+            color: var(--text-muted);
+            border: 1px solid var(--border);
+            flex-shrink: 0;
         }
 
         .login-card {
@@ -1822,7 +1838,7 @@
                             <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
                         </svg>
                     </span>
-                    <input id="user-search" class="search-input" placeholder="搜索学员名称、标签或消息..." oninput="onSearchInput()">
+                    <input id="user-search" class="search-input" placeholder="搜索备注、学员编号、标签或消息..." oninput="onSearchInput()">
                     <button id="search-clear" class="search-clear" onclick="clearSearch()" title="清除">&times;</button>
                 </div>
                 <div class="tag-filter-row" id="tag-filter-row"></div>
@@ -1883,11 +1899,13 @@
                         <div class="chat-header-info">
                             <div class="chat-header-title-row">
                                 <span class="chat-title" id="chat-title">学员</span>
+                                <span class="student-sub-badge" id="chat-student-badge" style="display:none;"></span>
                             </div>
                             <div class="chat-subtitle" id="chat-subtitle">最近活跃</div>
                         </div>
                     </div>
                     <div class="chat-header-right">
+                        <button class="btn btn-secondary" style="padding:6px 9px;" onclick="focusRemarkEditor()">备注</button>
                         <button class="btn btn-secondary hide-mobile" onclick="copyActiveUserLink()">复制链接</button>
                         <button class="btn btn-secondary details-toggle-btn" onclick="openInspectorDrawer()">详情</button>
                         <button class="btn btn-danger-ghost hide-mobile" onclick="requestDeleteActive()">删除</button>
@@ -1934,6 +1952,13 @@
             <div class="inspector-section">
                 <div class="inspector-section-title">基本信息</div>
                 <div class="detail-grid" id="inspector-details"></div>
+            </div>
+            <div class="inspector-section">
+                <div class="inspector-section-title">学员备注</div>
+                <div class="tag-input-row" style="margin-bottom:0;">
+                    <input type="text" id="remark-input" placeholder="输入备注（如姓名/微信/订单）..." maxlength="60">
+                    <button class="btn btn-primary" style="padding:6px 10px;" onclick="saveRemarkFromInput()">保存</button>
+                </div>
             </div>
             <div class="inspector-section">
                 <div class="inspector-section-title">客服专属链接</div>
@@ -2064,6 +2089,12 @@
                 addTagFromInput();
             }
         });
+        document.getElementById('remark-input').addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                saveRemarkFromInput();
+            }
+        });
 
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape') {
@@ -2088,13 +2119,37 @@
             toastTimer = setTimeout(() => toast.classList.remove('show'), 2200);
         }
 
-        // --- Boot & Auth ---
-        window.onload = async () => {
+        // --- Boot & Auth (Zero login flash when returning from push notifications) ---
+        let workspaceInitialized = false;
+        const initialTargetChat = new URLSearchParams(window.location.search).get('chat') || '';
+
+        async function bootApp() {
             syncViewportHeight();
-            if (await checkLogin()) {
-                enterWorkspace();
+            const loginScreen = document.getElementById('login-screen');
+            const likelyLoggedIn = localStorage.getItem('kefu_admin_logged_in') === '1';
+
+            // Show workspace immediately if we have a cached login hint (avoids login flash on push click).
+            if (likelyLoggedIn) {
+                loginScreen.classList.remove('visible');
+                appShell.classList.add('visible');
+                if (initialTargetChat) {
+                    appShell.classList.add('mobile-chat-open');
+                    document.getElementById('chat-empty-state').style.display = 'none';
+                    document.getElementById('chat-workspace').classList.add('active');
+                }
             }
-        };
+
+            if (await checkLogin()) {
+                localStorage.setItem('kefu_admin_logged_in', '1');
+                enterWorkspace();
+            } else {
+                localStorage.removeItem('kefu_admin_logged_in');
+                appShell.classList.remove('visible', 'mobile-chat-open');
+                loginScreen.classList.add('visible');
+            }
+        }
+
+        bootApp();
 
         async function checkLogin() {
             try {
@@ -2129,6 +2184,7 @@
                     errEl.textContent = '用户名或密码错误，请重试';
                     return;
                 }
+                localStorage.setItem('kefu_admin_logged_in', '1');
                 await enableMessageAlerts(true);
                 enterWorkspace();
             } catch {
@@ -2139,6 +2195,7 @@
         }
 
         async function logout() {
+            localStorage.removeItem('kefu_admin_logged_in');
             try {
                 await fetch('/support/api/admin/logout', { method: 'POST', credentials: 'include' });
             } catch {}
@@ -2148,22 +2205,31 @@
                 ws.close();
             }
             ws = null;
+            workspaceInitialized = false;
             activeUser = null;
             usersData = [];
             replyingTo = null;
             appShell.classList.remove('visible', 'mobile-chat-open');
-            document.getElementById('login-screen').style.display = 'flex';
+            document.getElementById('login-screen').classList.add('visible');
             document.getElementById('password-input').value = '';
         }
 
         function enterWorkspace() {
-            document.getElementById('login-screen').style.display = 'none';
+            document.getElementById('login-screen').classList.remove('visible');
             appShell.classList.add('visible');
-            initPwaAndPush();
+            if (!workspaceInitialized) {
+                workspaceInitialized = true;
+                initPwaAndPush();
+            }
+            const targetChat = new URLSearchParams(window.location.search).get('chat') || initialTargetChat;
+            if (targetChat && !activeUser) {
+                // Start loading target chat immediately in parallel with users list.
+                openChat(targetChat);
+            }
             loadUsers().then(() => {
-                const targetChat = new URLSearchParams(window.location.search).get('chat');
                 if (targetChat && usersData.some(u => u.email === targetChat)) {
-                    openChat(targetChat);
+                    if (activeUser !== targetChat) openChat(targetChat);
+                    else syncActiveChatHeaderAndInspector(usersData.find(u => u.email === targetChat));
                 }
             });
             initWebSocket();
@@ -2516,8 +2582,8 @@
             if (!('Notification' in window) || Notification.permission !== 'granted') return;
             if (document.visibilityState === 'visible' && activeUser === data.email) return;
 
-            const user = usersData.find(u => u.email === data.email);
-            const label = user?.display_name || data.userMeta?.display_name || data.email;
+            const user = usersData.find(u => u.email === data.email) || data.userMeta;
+            const label = user ? getUserFullLabel(user) : data.email;
             const parsed = parseMessageContent(data.content);
             const body = parsed.type === 'image' ? '[图片]' : (parsed.text || '新消息');
             const notification = new Notification(`收到 ${label} 的消息`, {
@@ -2543,16 +2609,31 @@
         function normalizeUser(raw) {
             const num = Number(raw.student_number || 0) || parseStudentNumber(raw.display_name);
             const displayName = raw.display_name || (num ? `学员${num}` : raw.email);
+            const remark = String(raw.remark || '').trim();
             const url = raw.url || (raw.secret ? `${window.location.origin}/?key=${encodeURIComponent(raw.secret)}` : '');
             return {
                 ...raw,
                 student_number: num,
                 display_name: displayName,
+                remark,
                 tags: Array.isArray(raw.tags) ? raw.tags : [],
                 url,
                 unread_count: Number(raw.unread_count || 0),
                 message_count: Number(raw.message_count || 0)
             };
+        }
+
+        function getUserPrimaryName(user) {
+            if (!user) return '';
+            return user.remark || user.display_name || user.email || '';
+        }
+
+        function getUserFullLabel(user) {
+            if (!user) return '';
+            if (user.remark && user.display_name && user.remark !== user.display_name) {
+                return `${user.remark} (${user.display_name})`;
+            }
+            return user.remark || user.display_name || user.email || '';
         }
 
         function parseStudentNumber(name) {
@@ -2756,7 +2837,9 @@
                 if (!q) return true;
                 const latestText = u.latest_content ? messagePreview(u.latest_content, u.latest_sender).toLowerCase() : '';
                 return (
+                    (u.remark || '').toLowerCase().includes(q) ||
                     (u.display_name || '').toLowerCase().includes(q) ||
+                    (u.student_number ? String(u.student_number).includes(q) : false) ||
                     (u.email || '').toLowerCase().includes(q) ||
                     (u.tags || []).some(t => t.toLowerCase().includes(q)) ||
                     latestText.includes(q)
@@ -2801,6 +2884,9 @@
                 const tagsHtml = (u.tags || []).slice(0, 3).map(t => `<span class="tag-chip">${escapeHtml(t)}</span>`).join('');
                 const extraTagCount = (u.tags || []).length > 3 ? `<span class="tag-chip">+${u.tags.length - 3}</span>` : '';
 
+                const primaryName = getUserPrimaryName(u);
+                const subBadgeHtml = u.remark ? `<span class="student-sub-badge">${escapeHtml(u.display_name)}</span>` : '';
+
                 if (activeTab === 'contacts') {
                     div.innerHTML = `
                         <div class="user-avatar">
@@ -2810,7 +2896,8 @@
                         <div class="user-body">
                             <div class="user-top-row">
                                 <div class="user-name-wrap">
-                                    <span class="user-name">${escapeHtml(u.display_name)}</span>
+                                    <span class="user-name">${escapeHtml(primaryName)}</span>
+                                    ${subBadgeHtml}
                                 </div>
                                 ${u.url ? `<button class="item-quick-btn" data-copy-url="${escapeAttr(u.url)}">复制链接</button>` : ''}
                             </div>
@@ -2825,7 +2912,7 @@
                         copyBtn.onclick = async (e) => {
                             e.stopPropagation();
                             const ok = await copyToClipboard(copyBtn.dataset.copyUrl);
-                            showToast(ok ? `已复制 ${u.display_name} 的链接` : '复制失败');
+                            showToast(ok ? `已复制 ${getUserFullLabel(u)} 的链接` : '复制失败');
                         };
                     }
                 } else {
@@ -2843,7 +2930,8 @@
                         <div class="user-body">
                             <div class="user-top-row">
                                 <div class="user-name-wrap">
-                                    <span class="user-name">${escapeHtml(u.display_name)}</span>
+                                    <span class="user-name">${escapeHtml(primaryName)}</span>
+                                    ${subBadgeHtml}
                                 </div>
                                 <span class="user-time">${escapeHtml(timeText)}</span>
                             </div>
@@ -2939,22 +3027,49 @@
         function syncActiveChatHeaderAndInspector(user) {
             if (!user) return;
             document.getElementById('chat-avatar').textContent = getAvatarText(user);
-            document.getElementById('chat-title').textContent = user.display_name;
+            document.getElementById('chat-title').textContent = getUserPrimaryName(user);
+            const subBadge = document.getElementById('chat-student-badge');
+            if (user.remark && user.display_name) {
+                subBadge.textContent = user.display_name;
+                subBadge.style.display = 'inline-flex';
+            } else {
+                subBadge.style.display = 'none';
+            }
 
             const readText = user.customer_read === true ? ' · 客户已读最新回复' : (user.customer_read === false ? ' · 客户未读最新回复' : '');
             document.getElementById('chat-subtitle').textContent = `最近活跃 ${formatFullTime(user.last_active)}${readText}`;
 
             // Inspector details
             document.getElementById('inspector-details').innerHTML = `
-                <div class="detail-row"><span class="detail-key">学员名称</span><span class="detail-val">${escapeHtml(user.display_name)}</span></div>
+                <div class="detail-row"><span class="detail-key">学员编号</span><span class="detail-val">${escapeHtml(user.display_name)}</span></div>
+                ${user.remark ? `<div class="detail-row"><span class="detail-key">当前备注</span><span class="detail-val">${escapeHtml(user.remark)}</span></div>` : ''}
                 <div class="detail-row"><span class="detail-key">会话 ID</span><span class="detail-val">${escapeHtml(user.email)}</span></div>
                 <div class="detail-row"><span class="detail-key">创建时间</span><span class="detail-val">${escapeHtml(formatFullTime(user.created_at || user.last_active))}</span></div>
                 <div class="detail-row"><span class="detail-key">最近活跃</span><span class="detail-val">${escapeHtml(formatFullTime(user.last_active))}</span></div>
             `;
 
+            const remarkInput = document.getElementById('remark-input');
+            if (remarkInput && document.activeElement !== remarkInput) {
+                remarkInput.value = user.remark || '';
+            }
+
             document.getElementById('inspector-link-box').textContent = user.url || '暂无专属链接';
 
             renderInspectorTags(user);
+        }
+
+        function focusRemarkEditor() {
+            if (!activeUser) return;
+            if (window.innerWidth < 1280) {
+                openInspectorDrawer();
+            }
+            setTimeout(() => {
+                const input = document.getElementById('remark-input');
+                if (input) {
+                    input.focus();
+                    input.select();
+                }
+            }, 60);
         }
 
         function renderInspectorTags(user) {
@@ -2996,30 +3111,44 @@
             document.getElementById('drawer-backdrop').classList.remove('open');
         }
 
-        // --- Tags Mutation ---
+        // --- Remark & Tags Mutation ---
         async function saveConversationMeta(email, updates) {
             const user = usersData.find(u => u.email === email);
-            if (!user) return;
+            if (!user) return false;
             const nextTags = updates.tags !== undefined ? updates.tags : user.tags;
+            const nextRemark = updates.remark !== undefined ? String(updates.remark || '').trim().slice(0, 60) : (user.remark || '');
 
             try {
                 const res = await fetch('/support/api/admin/conversation/meta', {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
                     credentials: 'include',
-                    body: JSON.stringify({ email, tags: nextTags })
+                    body: JSON.stringify({ email, tags: nextTags, remark: nextRemark })
                 });
                 if (res.status === 401) {
                     logout();
-                    return;
+                    return false;
                 }
                 if (!res.ok) throw new Error('meta update failed');
                 const data = await res.json();
                 user.tags = data.tags;
+                user.remark = String(data.remark || '').trim();
                 renderAllListsAndBadges();
                 if (activeUser === email) syncActiveChatHeaderAndInspector(user);
+                return true;
             } catch {
                 showToast('保存失败，请重试');
+                return false;
+            }
+        }
+
+        async function saveRemarkFromInput() {
+            if (!activeUser) return;
+            const input = document.getElementById('remark-input');
+            const remark = (input?.value || '').trim();
+            const ok = await saveConversationMeta(activeUser, { remark });
+            if (ok) {
+                showToast(remark ? `备注已保存为「${remark}」` : '已清除备注');
             }
         }
 
@@ -3054,11 +3183,12 @@
         function requestDeleteActive() {
             if (!activeUser) return;
             const user = usersData.find(u => u.email === activeUser);
-            const label = user?.display_name || activeUser;
+            const label = user ? getUserFullLabel(user) : activeUser;
+            const origName = user?.display_name || activeUser;
             pendingDeleteEmail = activeUser;
             document.getElementById('confirm-title').textContent = `删除 ${label}？`;
             document.getElementById('confirm-desc').textContent =
-                `将永久删除 ${label} 的全部聊天记录、标签和未读数据。原客服链接依然有效，对方再次发送消息时会自动恢复为「${label}」并重新出现在聊天与通讯录中。`;
+                `将永久删除 ${label} 的全部聊天记录、备注、标签和未读数据。原客服链接依然有效，对方再次发送消息时会自动恢复为「${origName}」并重新出现在聊天与通讯录中。`;
             document.getElementById('confirm-modal').classList.add('open');
         }
 
@@ -3134,6 +3264,7 @@
                     if (target) {
                         target.status = data.status;
                         target.tags = Array.isArray(data.tags) ? data.tags : [];
+                        if (data.remark !== undefined) target.remark = String(data.remark || '').trim();
                         renderAllListsAndBadges();
                         if (activeUser === data.email) syncActiveChatHeaderAndInspector(target);
                     }
