@@ -185,7 +185,7 @@
             <button onclick="generateConversationKey()">生成对话秘钥</button>
             <div class="generated-key" id="generated-key">生成后会显示秘钥和链接</div>
         </div>
-        <div id="user-list"></div>
+        <div style="padding:8px"><input id="user-search" placeholder="搜索客户" oninput="renderUserList()" style="width:100%;padding:8px"></div><div id="user-list"></div>
     </div>
 
     <!-- 具体聊天界面 -->
@@ -195,7 +195,7 @@
                 <svg viewBox="0 0 24 24"><path d="M15.41 16.59L10.83 12l4.58-4.59L14 6l-6 6 6 6z"/></svg> 列表
             </div>
             <div class="chat-title" id="chat-title">客户</div>
-            <button class="chat-delete-btn" onclick="deleteActiveConversation()">删除</button>
+            <select id="chat-status" onchange="saveMeta()"><option value="open">处理中</option><option value="pending">待跟进</option><option value="resolved">已解决</option><option value="closed">已关闭</option></select><button class="chat-delete-btn" onclick="deleteActiveConversation()">删除</button>
         </div>
         <div id="messages-container"></div>
         <div id="input-area">
@@ -512,7 +512,8 @@
                 return;
             }
 
-            usersData.forEach(u => {
+            const q=(document.getElementById("user-search")?.value||"").toLowerCase();
+            usersData.filter(u => !q || u.email.toLowerCase().includes(q) || (u.status||"").includes(q) || (u.tags||"").includes(q)).forEach(u => {
                 const div = document.createElement('div');
                 div.className = 'user-item';
                 div.onclick = () => openChat(u.email);
@@ -593,6 +594,7 @@
             document.getElementById('list-screen').style.display = 'none';
             document.getElementById('chat-screen').style.display = 'flex';
             document.getElementById('chat-title').textContent = email;
+            const found=usersData.find(x=>x.email===email); if(found) document.getElementById("chat-status").value=found.status||"open";
             syncViewportHeight();
             
             document.getElementById('messages-container').innerHTML = ''; // 清空
@@ -724,12 +726,15 @@
                 bubble.innerHTML = escapeHtml(parsed.text).replace(/\n/g, "<br>");
             }
             
-            wrapper.appendChild(bubble);
+            const quote = document.createElement("button"); quote.textContent="引用"; quote.style="font-size:11px;border:0;background:none;color:#2481cc"; quote.onclick=()=>{msgInput.value=`> ${parsed.text||"[图片]"}\n`; msgInput.focus();};
+                wrapper.appendChild(bubble);
+                if(sender === "user") wrapper.appendChild(quote);
             container.appendChild(wrapper);
             
             if (autoScroll) scrollToBottom();
         }
 
+        async function saveMeta(){ if(!activeUser)return; const u=usersData.find(x=>x.email===activeUser); const status=document.getElementById("chat-status").value; await fetch("/support/api/admin/conversation/meta",{method:"PUT",headers:{"Content-Type":"application/json"},credentials:"include",body:JSON.stringify({email:activeUser,status,tags:u?.tags||[]})}); if(u)u.status=status; renderUserList(); }
         function openImageModal(url) { document.getElementById('image-modal-img').src = url; document.getElementById('image-modal').classList.add('open'); }
         function closeImageModal(event) { if (!event || event.target.id === 'image-modal') document.getElementById('image-modal').classList.remove('open'); }
         function formatMessageTime(value) { const d = new Date(value); return isNaN(d) ? '' : d.toLocaleString([], {year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'}); }
