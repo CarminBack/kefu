@@ -8,20 +8,35 @@ const https = require('https');
 const crypto = require('crypto');
 const TelegramBot = require('node-telegram-bot-api');
 
-// --- Telegram Configuration ---
+// --- Configuration ---
 const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN;
 const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID;
+const DISABLE_TELEGRAM = process.env.DISABLE_TELEGRAM === '1';
+const TG_MOCK_LOG = process.env.TG_MOCK_LOG || '';
+const TG_ALERT_DELAY_MS = Math.max(100, Number(process.env.TG_ALERT_DELAY_MS || 180000));
+const DEFAULT_PUBLIC_BASE_URL = process.env.PUBLIC_BASE_URL || 'https://kefu.mewinyou.shop';
+const PORT = Number(process.env.PORT || 19999);
 
-if (!TELEGRAM_TOKEN || !ADMIN_CHAT_ID) {
+if (!DISABLE_TELEGRAM && (!TELEGRAM_TOKEN || !ADMIN_CHAT_ID)) {
     throw new Error('TELEGRAM_TOKEN and ADMIN_CHAT_ID environment variables are required.');
 }
 
-const bot = new TelegramBot(TELEGRAM_TOKEN, { polling: true });
+const ADMIN_USERNAME = process.env.ADMIN_USERNAME;
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
+
+if (!ADMIN_USERNAME || !ADMIN_PASSWORD) {
+    throw new Error('ADMIN_USERNAME and ADMIN_PASSWORD environment variables are required.');
+}
+
+const bot = DISABLE_TELEGRAM
+    ? null
+    : new TelegramBot(TELEGRAM_TOKEN, { polling: true });
 
 const app = express();
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
-const DATA_DIR = path.join(__dirname, 'data');
+
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const IMAGE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -31,12 +46,7 @@ const IMAGE_TYPES = {
     'image/gif': 'gif',
     'image/webp': 'webp'
 };
-const ADMIN_USERNAME = process.env.ADMIN_USERNAME;
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
-
-if (!ADMIN_USERNAME || !ADMIN_PASSWORD) {
-    throw new Error('ADMIN_USERNAME and ADMIN_PASSWORD environment variables are required.');
-}
+const VALID_STATUSES = ['open', 'pending', 'resolved', 'closed'];
 const ADMIN_COOKIE = 'support_admin_session';
 const ADMIN_SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7;
 const adminSessions = new Map();
@@ -45,42 +55,373 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 cleanupExpiredUploads();
 setInterval(cleanupExpiredUploads, 6 * 60 * 60 * 1000);
 
-// Initialize SQLite Database
+// --- Error Logging Setup ---
+const originalConsoleError = console.error.bind(console);
+console.error = (...args) => {
+    originalConsoleError(...args);
+    try {
+        const line = `${new Date().toISOString()}: ${args.map(a => (a instanceof Error ? a.stack || a.message : String(a))).join(' ')}\n`;
+        fs.appendFileSync(path.join(DATA_DIR, 'error.log'), line);
+    } catch {}
+};
+
+// --- SQLite Helpers ---
 const dbPath = path.join(DATA_DIR, 'chat.db');
 const db = new sqlite3.Database(dbPath, (err) => {
-    if (err) console.error('Error opening database', err);
-    else {
-        db.run(`CREATE TABLE IF NOT EXISTS messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            email TEXT NOT NULL,
-            sender TEXT NOT NULL,
-            content TEXT NOT NULL,
-            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-            tg_message_id TEXT,
-            is_read INTEGER DEFAULT 0
-        )`);
-        db.run(`CREATE TABLE IF NOT EXISTS conversation_meta (email TEXT PRIMARY KEY, display_name TEXT, status TEXT NOT NULL DEFAULT 'open', tags TEXT NOT NULL DEFAULT '[]', updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`);
-        db.run(`CREATE TABLE IF NOT EXISTS conversation_keys (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            secret TEXT NOT NULL UNIQUE,
-            conversation_id TEXT NOT NULL UNIQUE,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            used_at DATETIME,
-            revoked INTEGER DEFAULT 0
-        )`);
-    }
+    if (err) console.error('Error opening database:', err);
 });
 
-// Store connected clients: email -> Set<WebSocket>
-const clients = new Map();
-// Store complete websocket connection metadata temporarily if needed
+function dbRun(sql, params = []) {
+    return new Promise((resolve, reject) => {
+        db.run(sql, params, function (err) {
+            if (err) return reject(err);
+            resolve({ lastID: this.lastID, changes: this.changes });
+        });
+    });
+}
+
+function dbGet(sql, params = []) {
+    return new Promise((resolve, reject) => {
+        db.get(sql, params, (err, row) => {
+            if (err) return reject(err);
+            resolve(row || null);
+        });
+    });
+}
+
+function dbAll(sql, params = []) {
+    return new Promise((resolve, reject) => {
+        db.all(sql, params, (err, rows) => {
+            if (err) return reject(err);
+            resolve(rows || []);
+        });
+    });
+}
+
+// Serialize student number / migration mutations to avoid duplicate numbers under concurrency.
+let studentNumberQueue = Promise.resolve();
+function withStudentLock(task) {
+    const run = studentNumberQueue.then(task, task);
+    studentNumberQueue = run.catch(() => {});
+    return run;
+}
+
+function parseStudentNumberFromName(name) {
+    const match = /^学员(\d+)$/.exec(String(name || '').trim());
+    return match ? Number(match[1]) : null;
+}
+
+function formatStudentName(num) {
+    return `学员${num}`;
+}
+
+function toIsoTimestamp(value) {
+    if (!value) return null;
+    if (value instanceof Date) return isNaN(value.getTime()) ? null : value.toISOString();
+    const str = String(value).trim();
+    if (!str) return null;
+    if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(str)) {
+        return `${str.replace(' ', 'T')}Z`;
+    }
+    const date = new Date(str);
+    return isNaN(date.getTime()) ? str : date.toISOString();
+}
+
+function parseTags(raw) {
+    if (Array.isArray(raw)) {
+        return [...new Set(raw.map(t => String(t || '').trim()).filter(Boolean))].slice(0, 20);
+    }
+    try {
+        const parsed = JSON.parse(raw || '[]');
+        if (Array.isArray(parsed)) {
+            return [...new Set(parsed.map(t => String(t || '').trim()).filter(Boolean))].slice(0, 20);
+        }
+    } catch {}
+    return [];
+}
+
+async function getTableColumns(tableName) {
+    const rows = await dbAll(`PRAGMA table_info(${tableName})`);
+    return new Set(rows.map(r => r.name));
+}
+
+async function migrateDatabase() {
+    await dbRun(`PRAGMA busy_timeout = 5000`);
+
+    await dbRun(`CREATE TABLE IF NOT EXISTS messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        email TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        content TEXT NOT NULL,
+        timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+        tg_message_id TEXT,
+        is_read INTEGER DEFAULT 0,
+        tg_alert_sent INTEGER DEFAULT 0
+    )`);
+
+    await dbRun(`CREATE TABLE IF NOT EXISTS conversation_keys (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        secret TEXT NOT NULL UNIQUE,
+        conversation_id TEXT NOT NULL UNIQUE,
+        student_number INTEGER,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        used_at DATETIME,
+        revoked INTEGER DEFAULT 0
+    )`);
+
+    await dbRun(`CREATE TABLE IF NOT EXISTS conversation_meta (
+        email TEXT PRIMARY KEY,
+        student_number INTEGER,
+        display_name TEXT,
+        status TEXT NOT NULL DEFAULT 'open',
+        tags TEXT NOT NULL DEFAULT '[]',
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`);
+
+    await dbRun(`CREATE TABLE IF NOT EXISTS sequences (
+        name TEXT PRIMARY KEY,
+        value INTEGER NOT NULL
+    )`);
+
+    // 1. Safe column additions for existing tables
+    const msgCols = await getTableColumns('messages');
+    let addedTgAlertSent = false;
+    if (!msgCols.has('tg_alert_sent')) {
+        await dbRun(`ALTER TABLE messages ADD COLUMN tg_alert_sent INTEGER DEFAULT 0`);
+        addedTgAlertSent = true;
+    }
+    if (addedTgAlertSent) {
+        // Prevent historical unread messages from flooding Telegram on first boot after migration.
+        await dbRun(`UPDATE messages SET tg_alert_sent = 1 WHERE IFNULL(tg_alert_sent, 0) = 0`);
+    }
+
+    const keyCols = await getTableColumns('conversation_keys');
+    if (!keyCols.has('student_number')) {
+        await dbRun(`ALTER TABLE conversation_keys ADD COLUMN student_number INTEGER`);
+    }
+
+    const metaCols = await getTableColumns('conversation_meta');
+    if (!metaCols.has('student_number')) {
+        await dbRun(`ALTER TABLE conversation_meta ADD COLUMN student_number INTEGER`);
+    }
+    if (!metaCols.has('display_name')) {
+        await dbRun(`ALTER TABLE conversation_meta ADD COLUMN display_name TEXT`);
+    }
+    if (!metaCols.has('created_at')) {
+        await dbRun(`ALTER TABLE conversation_meta ADD COLUMN created_at DATETIME`);
+        await dbRun(`UPDATE conversation_meta SET created_at = COALESCE(updated_at, CURRENT_TIMESTAMP) WHERE created_at IS NULL`);
+    }
+    if (!metaCols.has('updated_at')) {
+        await dbRun(`ALTER TABLE conversation_meta ADD COLUMN updated_at DATETIME`);
+        await dbRun(`UPDATE conversation_meta SET updated_at = COALESCE(created_at, CURRENT_TIMESTAMP) WHERE updated_at IS NULL`);
+    }
+
+    // 2. Backfill existing conversation_meta rows that might have display_name without student_number
+    const existingMetaRows = await dbAll(`SELECT email, student_number, display_name, created_at, updated_at FROM conversation_meta`);
+    for (const row of existingMetaRows) {
+        let num = Number(row.student_number) || parseStudentNumberFromName(row.display_name);
+        if (num && (!row.student_number || !row.display_name)) {
+            await dbRun(
+                `UPDATE conversation_meta SET student_number = ?, display_name = ? WHERE email = ?`,
+                [num, formatStudentName(num), row.email]
+            );
+            await dbRun(
+                `UPDATE conversation_keys SET student_number = COALESCE(student_number, ?) WHERE conversation_id = ?`,
+                [num, row.email]
+            );
+        }
+    }
+
+    // 3. Determine current max student_number across sequences, conversation_keys, conversation_meta
+    const seqRow = await dbGet(`SELECT value FROM sequences WHERE name = 'student_number'`);
+    const maxKeyRow = await dbGet(`SELECT MAX(student_number) AS max_num FROM conversation_keys`);
+    const maxMetaRow = await dbGet(`SELECT MAX(student_number) AS max_num FROM conversation_meta`);
+    let maxNum = Math.max(
+        Number(seqRow?.value || 0),
+        Number(maxKeyRow?.max_num || 0),
+        Number(maxMetaRow?.max_num || 0)
+    );
+
+    // 4. Backfill any active conversations (those with existing messages) missing from conversation_meta
+    const orphanConversations = await dbAll(`
+        SELECT
+            m.email,
+            MIN(m.timestamp) AS first_ts,
+            MAX(m.timestamp) AS last_ts,
+            ck.id AS key_id,
+            ck.student_number AS key_student_number,
+            ck.created_at AS key_created_at
+        FROM messages m
+        LEFT JOIN conversation_meta cm ON cm.email = m.email
+        LEFT JOIN conversation_keys ck ON ck.conversation_id = m.email
+        WHERE cm.email IS NULL
+        GROUP BY m.email
+        ORDER BY COALESCE(ck.id, 999999999) ASC, MIN(m.id) ASC
+    `);
+
+    for (const conv of orphanConversations) {
+        let studentNum = Number(conv.key_student_number || 0);
+        if (!studentNum) {
+            maxNum += 1;
+            studentNum = maxNum;
+            if (conv.key_id) {
+                await dbRun(
+                    `UPDATE conversation_keys SET student_number = ? WHERE id = ?`,
+                    [studentNum, conv.key_id]
+                );
+            }
+        }
+        const createdAt = conv.key_created_at || conv.first_ts || new Date().toISOString().replace('T', ' ').slice(0, 19);
+        const updatedAt = conv.last_ts || createdAt;
+        await dbRun(
+            `INSERT OR IGNORE INTO conversation_meta (email, student_number, display_name, status, tags, created_at, updated_at)
+             VALUES (?, ?, ?, 'open', '[]', ?, ?)`,
+            [conv.email, studentNum, formatStudentName(studentNum), createdAt, updatedAt]
+        );
+    }
+
+    // 5. Ensure every conversation_meta row has a student_number and display_name
+    const unnamedMeta = await dbAll(`
+        SELECT cm.email, ck.id AS key_id, ck.student_number AS key_student_number
+        FROM conversation_meta cm
+        LEFT JOIN conversation_keys ck ON ck.conversation_id = cm.email
+        WHERE cm.student_number IS NULL OR cm.display_name IS NULL OR cm.display_name = ''
+        ORDER BY COALESCE(ck.id, 999999999) ASC, cm.rowid ASC
+    `);
+    for (const row of unnamedMeta) {
+        let studentNum = Number(row.key_student_number || 0);
+        if (!studentNum) {
+            maxNum += 1;
+            studentNum = maxNum;
+            if (row.key_id) {
+                await dbRun(`UPDATE conversation_keys SET student_number = ? WHERE id = ?`, [studentNum, row.key_id]);
+            }
+        }
+        await dbRun(
+            `UPDATE conversation_meta SET student_number = ?, display_name = ? WHERE email = ?`,
+            [studentNum, formatStudentName(studentNum), row.email]
+        );
+    }
+
+    // 6. Sync conversation_keys.student_number from conversation_meta where missing
+    await dbRun(`
+        UPDATE conversation_keys
+        SET student_number = (
+            SELECT cm.student_number FROM conversation_meta cm
+            WHERE cm.email = conversation_keys.conversation_id
+        )
+        WHERE student_number IS NULL
+          AND EXISTS (SELECT 1 FROM conversation_meta cm WHERE cm.email = conversation_keys.conversation_id AND cm.student_number IS NOT NULL)
+    `);
+
+    // 7. Persist monotonic sequence value
+    await dbRun(
+        `INSERT INTO sequences (name, value) VALUES ('student_number', ?)
+         ON CONFLICT(name) DO UPDATE SET value = MAX(sequences.value, excluded.value)`,
+        [maxNum]
+    );
+
+    // 8. Indexes for integrity & performance
+    await dbRun(`CREATE UNIQUE INDEX IF NOT EXISTS idx_conversation_keys_student_number ON conversation_keys(student_number) WHERE student_number IS NOT NULL`);
+    await dbRun(`CREATE UNIQUE INDEX IF NOT EXISTS idx_conversation_meta_student_number ON conversation_meta(student_number) WHERE student_number IS NOT NULL`);
+    await dbRun(`CREATE INDEX IF NOT EXISTS idx_messages_email_id ON messages(email, id)`);
+    await dbRun(`CREATE INDEX IF NOT EXISTS idx_messages_unread_alert ON messages(sender, is_read, tg_alert_sent)`);
+}
+
+async function allocateNextStudentNumberLocked() {
+    const seqRow = await dbGet(`SELECT value FROM sequences WHERE name = 'student_number'`);
+    const maxKeyRow = await dbGet(`SELECT MAX(student_number) AS max_num FROM conversation_keys`);
+    const maxMetaRow = await dbGet(`SELECT MAX(student_number) AS max_num FROM conversation_meta`);
+    const nextNum = Math.max(
+        Number(seqRow?.value || 0),
+        Number(maxKeyRow?.max_num || 0),
+        Number(maxMetaRow?.max_num || 0)
+    ) + 1;
+
+    await dbRun(
+        `INSERT INTO sequences (name, value) VALUES ('student_number', ?)
+         ON CONFLICT(name) DO UPDATE SET value = excluded.value`,
+        [nextNum]
+    );
+    return nextNum;
+}
+
+// Recreates conversation_meta when a previously deleted user sends a message via their old link,
+// restoring their exact original student_number without creating duplicates.
+async function ensureConversationMetaForUser(email) {
+    const existing = await dbGet(
+        `SELECT cm.*, ck.secret FROM conversation_meta cm LEFT JOIN conversation_keys ck ON ck.conversation_id = cm.email WHERE cm.email = ?`,
+        [email]
+    );
+    if (existing) {
+        return { meta: existing, recreated: false };
+    }
+
+    return withStudentLock(async () => {
+        const again = await dbGet(
+            `SELECT cm.*, ck.secret FROM conversation_meta cm LEFT JOIN conversation_keys ck ON ck.conversation_id = cm.email WHERE cm.email = ?`,
+            [email]
+        );
+        if (again) {
+            return { meta: again, recreated: false };
+        }
+
+        const keyRow = await dbGet(
+            `SELECT id, secret, conversation_id, student_number FROM conversation_keys WHERE conversation_id = ?`,
+            [email]
+        );
+
+        let studentNum = Number(keyRow?.student_number || 0);
+        if (!studentNum) {
+            studentNum = await allocateNextStudentNumberLocked();
+            if (keyRow) {
+                await dbRun(`UPDATE conversation_keys SET student_number = ? WHERE id = ?`, [studentNum, keyRow.id]);
+            }
+        }
+
+        const displayName = formatStudentName(studentNum);
+        await dbRun(
+            `INSERT INTO conversation_meta (email, student_number, display_name, status, tags, created_at, updated_at)
+             VALUES (?, ?, ?, 'open', '[]', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+            [email, studentNum, displayName]
+        );
+
+        const created = await dbGet(
+            `SELECT cm.*, ck.secret FROM conversation_meta cm LEFT JOIN conversation_keys ck ON ck.conversation_id = cm.email WHERE cm.email = ?`,
+            [email]
+        );
+        return { meta: created, recreated: true };
+    });
+}
+
+// --- Connected WebSockets ---
+const clients = new Map(); // email -> Set<WebSocket>
 const activeConnections = new Set();
-const admins = new Set(); // Browser admins if any
+const admins = new Set();
+const sendingTgAlerts = new Set();
+
+function broadcastToAdmins(payload) {
+    const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    admins.forEach(adminWs => {
+        if (adminWs.readyState === WebSocket.OPEN) {
+            adminWs.send(text);
+        }
+    });
+}
+
+// --- Express Middleware & Routes ---
+app.get('/favicon.ico', (req, res) => {
+    res.type('image/svg+xml');
+    res.sendFile(path.join(__dirname, 'public', 'favicon.svg'));
+});
 
 app.use(express.static(path.join(__dirname, 'public')));
 // Stable, non-obvious admin URL; keep the legacy page working for old bookmarks.
 app.get('/carmin', (req, res) => res.sendFile(path.join(__dirname, 'public', 'admin.html')));
 app.get('/carmin/', (req, res) => res.sendFile(path.join(__dirname, 'public', 'admin.html')));
+app.get('/health', (req, res) => res.json({ ok: true }));
+
 app.use('/uploads', express.static(UPLOAD_DIR));
 app.use('/support/uploads', express.static(UPLOAD_DIR));
 app.use(express.json());
@@ -157,21 +498,58 @@ function createConversationId() {
     return `会话-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
 }
 
-function validateConversationKey(secret, callback) {
-    const normalized = normalizeSecret(secret);
-    if (!normalized) return callback(null, null);
-    db.get(
-        `SELECT secret, conversation_id FROM conversation_keys WHERE secret = ? AND revoked = 0`,
-        [normalized],
-        (err, row) => {
-            if (err) return callback(err);
-            if (!row) return callback(null, null);
-            db.run(`UPDATE conversation_keys SET used_at = COALESCE(used_at, CURRENT_TIMESTAMP) WHERE secret = ?`, [normalized]);
-            callback(null, row);
-        }
-    );
+function getRequestBaseUrl(req) {
+    if (!req) return DEFAULT_PUBLIC_BASE_URL;
+    const proto = req.headers['x-forwarded-proto'] || (req.socket && req.socket.encrypted ? 'https' : 'http');
+    const host = req.headers.host || 'kefu.mewinyou.shop';
+    return `${proto}://${host}`;
 }
 
+function buildConversationUrl(baseUrl, secret) {
+    if (!secret) return '';
+    return `${baseUrl}/?key=${encodeURIComponent(secret)}`;
+}
+
+async function validateConversationKey(secret) {
+    const normalized = normalizeSecret(secret);
+    if (!normalized) return null;
+    const row = await dbGet(
+        `SELECT id, secret, conversation_id, student_number FROM conversation_keys WHERE secret = ? AND revoked = 0`,
+        [normalized]
+    );
+    if (!row) return null;
+    await dbRun(`UPDATE conversation_keys SET used_at = COALESCE(used_at, CURRENT_TIMESTAMP) WHERE secret = ?`, [normalized]);
+    return row;
+}
+
+function formatUserSummary(row, baseUrl) {
+    const studentNumber = Number(row.student_number || 0) || parseStudentNumberFromName(row.display_name) || 0;
+    const displayName = row.display_name || (studentNumber ? formatStudentName(studentNumber) : row.email);
+    const createdAt = toIsoTimestamp(row.created_at);
+    const updatedAt = toIsoTimestamp(row.updated_at);
+    const lastMessageAt = toIsoTimestamp(row.last_message_at);
+    const lastActive = toIsoTimestamp(row.last_active) || lastMessageAt || createdAt || updatedAt || new Date().toISOString();
+    return {
+        email: row.email,
+        student_number: studentNumber,
+        display_name: displayName,
+        status: VALID_STATUSES.includes(row.status) ? row.status : 'open',
+        tags: parseTags(row.tags),
+        secret: row.secret || null,
+        url: row.secret ? buildConversationUrl(baseUrl, row.secret) : null,
+        created_at: createdAt,
+        updated_at: updatedAt,
+        last_message_at: lastMessageAt,
+        last_active: lastActive,
+        message_count: Number(row.message_count || 0),
+        latest_content: row.latest_content || null,
+        latest_sender: row.latest_sender || null,
+        unread_count: Number(row.unread_count || 0),
+        customer_read: row.customer_read === null || row.customer_read === undefined ? null : Boolean(row.customer_read)
+    };
+}
+
+// --- Auth Endpoints ---
 app.post(['/api/admin/login', '/support/api/admin/login'], (req, res) => {
     const { username = '', password = '' } = req.body || {};
     if (!safeEqual(username, ADMIN_USERNAME) || !safeEqual(password, ADMIN_PASSWORD)) {
@@ -197,155 +575,252 @@ app.get(['/api/admin/me', '/support/api/admin/me'], (req, res) => {
     res.json({ ok: true, username: session.session.username });
 });
 
-app.post(['/api/admin/conversation-key', '/support/api/admin/conversation-key'], (req, res) => {
+// --- Conversation Key Generation ---
+app.post(['/api/admin/conversation-key', '/support/api/admin/conversation-key'], async (req, res) => {
     if (!requireAdmin(req, res)) return;
 
-    const secret = createConversationSecret();
-    const conversationId = createConversationId();
-    db.get(`SELECT MAX(CAST(REPLACE(display_name, '学员', '') AS INTEGER)) AS n FROM conversation_meta WHERE display_name LIKE '学员%'`, (nameErr, nameRow) => {
-    const displayName = `学员${Number(nameRow?.n || 0) + 1}`;
-    db.run(
-        `INSERT INTO conversation_keys (secret, conversation_id) VALUES (?, ?)`,
-        [secret, conversationId],
-        function(err) {
-            if (err) return res.status(500).json({ error: err.message });
-            db.run(`INSERT OR IGNORE INTO conversation_meta(email, display_name) VALUES (?, ?)`, [conversationId, displayName]);
-            const proto = req.headers['x-forwarded-proto'] || (req.socket.encrypted ? 'https' : 'http');
-            const host = req.headers.host || 'kefu.mewinyou.shop';
-            res.json({
-                ok: true,
+    try {
+        const baseUrl = getRequestBaseUrl(req);
+        const created = await withStudentLock(async () => {
+            const secret = createConversationSecret();
+            const conversationId = createConversationId();
+            const studentNumber = await allocateNextStudentNumberLocked();
+            const displayName = formatStudentName(studentNumber);
+
+            await dbRun(
+                `INSERT INTO conversation_keys (secret, conversation_id, student_number) VALUES (?, ?, ?)`,
+                [secret, conversationId, studentNumber]
+            );
+            await dbRun(
+                `INSERT INTO conversation_meta (email, student_number, display_name, status, tags, created_at, updated_at)
+                 VALUES (?, ?, ?, 'open', '[]', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+                [conversationId, studentNumber, displayName]
+            );
+
+            const row = await dbGet(
+                `SELECT cm.*, ck.secret, cm.created_at AS last_active, NULL AS last_message_at, 0 AS message_count,
+                        NULL AS latest_content, NULL AS latest_sender, 0 AS unread_count, NULL AS customer_read
+                 FROM conversation_meta cm
+                 LEFT JOIN conversation_keys ck ON ck.conversation_id = cm.email
+                 WHERE cm.email = ?`,
+                [conversationId]
+            );
+            return {
                 secret,
-                conversation_id: conversationId,
-                url: `${proto}://${host}/?key=${encodeURIComponent(secret)}`
-            });
-        }
-    );
-    });
-});
-
-app.post(['/api/conversation-key/verify', '/support/api/conversation-key/verify'], (req, res) => {
-    validateConversationKey(req.body && req.body.secret, (err, row) => {
-        if (err) return res.status(500).json({ error: err.message });
-        if (!row) return res.status(401).json({ error: '对话秘钥无效' });
-        res.json({ ok: true, conversation_id: row.conversation_id, secret: row.secret });
-    });
-});
-
-// API: Get history
-function historyHandler(req, res, options = {}) {
-    const { email } = req.query;
-    if (!email) return res.status(400).send('Email required');
-    if (options.requireKey) {
-        validateConversationKey(req.query.key, (keyErr, row) => {
-            if (keyErr) return res.status(500).json({ error: keyErr.message });
-            if (!row || row.conversation_id !== email) return res.status(401).json({ error: '对话秘钥无效' });
-            return historyHandler(req, res, { ...options, requireKey: false });
+                conversationId,
+                studentNumber,
+                displayName,
+                url: buildConversationUrl(baseUrl, secret),
+                user: formatUserSummary(row, baseUrl)
+            };
         });
-        return;
+
+        broadcastToAdmins({
+            type: 'conversation_created',
+            user: created.user
+        });
+
+        res.json({
+            ok: true,
+            secret: created.secret,
+            conversation_id: created.conversationId,
+            student_number: created.studentNumber,
+            display_name: created.displayName,
+            url: created.url,
+            user: created.user
+        });
+    } catch (err) {
+        console.error('Error generating conversation key:', err);
+        res.status(500).json({ error: err.message });
     }
-    db.all(`SELECT sender, content, timestamp FROM messages WHERE email = ? ORDER BY timestamp ASC`, [email], (err, rows) => {
-        if (err) return res.status(500).json({ error: err.message });
-        if (options.markUserMessagesRead) {
-            db.run(`UPDATE messages SET is_read = 1 WHERE email = ? AND sender = 'user'`, [email]);
+});
+
+app.post(['/api/conversation-key/verify', '/support/api/conversation-key/verify'], async (req, res) => {
+    try {
+        const row = await validateConversationKey(req.body && req.body.secret);
+        if (!row) return res.status(401).json({ error: '对话秘钥无效' });
+        res.json({
+            ok: true,
+            conversation_id: row.conversation_id,
+            secret: row.secret,
+            student_number: row.student_number || null,
+            display_name: row.student_number ? formatStudentName(row.student_number) : null
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// --- History Endpoints ---
+async function historyHandler(req, res, options = {}) {
+    try {
+        const { email } = req.query;
+        if (!email) return res.status(400).json({ error: 'Email required' });
+
+        if (options.requireKey) {
+            const row = await validateConversationKey(req.query.key);
+            if (!row || row.conversation_id !== email) {
+                return res.status(401).json({ error: '对话秘钥无效' });
+            }
         }
-        res.json(rows);
-    });
+
+        const rows = await dbAll(
+            `SELECT id, sender, content, timestamp FROM messages WHERE email = ? ORDER BY id ASC`,
+            [email]
+        );
+
+        if (options.markUserMessagesRead) {
+            await dbRun(`UPDATE messages SET is_read = 1 WHERE email = ? AND sender = 'user' AND IFNULL(is_read, 0) = 0`, [email]);
+        }
+
+        res.json(rows.map(r => ({
+            id: r.id,
+            sender: r.sender,
+            content: r.content,
+            timestamp: toIsoTimestamp(r.timestamp)
+        })));
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
 }
 
 app.get('/api/history', (req, res) => historyHandler(req, res, { requireKey: true }));
 app.get('/support/api/history', (req, res) => historyHandler(req, res, { requireKey: true }));
-
-// API: Get users
-function usersHandler(req, res) {
-    db.all(`
-        SELECT
-            m.email,
-            MAX(m.timestamp) AS last_active,
-            (
-                SELECT m2.content FROM messages m2
-                WHERE m2.email = m.email
-                ORDER BY m2.timestamp DESC, m2.id DESC
-                LIMIT 1
-            ) AS latest_content,
-            (
-                SELECT m2.sender FROM messages m2
-                WHERE m2.email = m.email
-                ORDER BY m2.timestamp DESC, m2.id DESC
-                LIMIT 1
-            ) AS latest_sender,
-            (
-                SELECT COUNT(*) FROM messages unread
-                WHERE unread.email = m.email AND unread.sender = 'user' AND IFNULL(unread.is_read, 0) = 0
-            ) AS unread_count,
-            (
-                SELECT admin_msg.is_read FROM messages admin_msg
-                WHERE admin_msg.email = m.email AND admin_msg.sender = 'admin'
-                ORDER BY admin_msg.timestamp DESC, admin_msg.id DESC
-                LIMIT 1
-            ) AS customer_read
-        FROM messages m LEFT JOIN conversation_meta cm ON cm.email = m.email
-        GROUP BY m.email
-        ORDER BY last_active DESC
-    `, [], (err, rows) => {
-        if (err) return res.status(500).json({ error: err.message });
-        res.json(rows.map(row => ({
-            ...row,
-            unread_count: Number(row.unread_count || 0),
-            customer_read: row.customer_read === null || row.customer_read === undefined ? null : Boolean(row.customer_read)
-        })));
-    });
-}
-
-app.get('/api/users', (req, res) => {
-    if (!requireAdmin(req, res)) return;
-    usersHandler(req, res);
-});
-app.get('/support/api/users', (req, res) => {
-    if (!requireAdmin(req, res)) return;
-    usersHandler(req, res);
-});
-
-app.get(['/api/admin/users', '/support/api/admin/users'], (req, res) => {
-    if (!requireAdmin(req, res)) return;
-    usersHandler(req, res);
-});
 
 app.get(['/api/admin/history', '/support/api/admin/history'], (req, res) => {
     if (!requireAdmin(req, res)) return;
     historyHandler(req, res, { markUserMessagesRead: true });
 });
 
-app.post(['/api/admin/conversation/read', '/support/api/admin/conversation/read'], (req, res) => {
+// --- Users / Contacts List ---
+async function usersHandler(req, res) {
+    try {
+        const baseUrl = getRequestBaseUrl(req);
+        const rows = await dbAll(`
+            SELECT
+                cm.email,
+                cm.student_number,
+                cm.display_name,
+                cm.status,
+                cm.tags,
+                cm.created_at,
+                cm.updated_at,
+                ck.secret,
+                COALESCE(MAX(m.timestamp), cm.created_at, cm.updated_at) AS last_active,
+                MAX(m.timestamp) AS last_message_at,
+                COUNT(m.id) AS message_count,
+                (
+                    SELECT m2.content FROM messages m2
+                    WHERE m2.email = cm.email
+                    ORDER BY m2.id DESC
+                    LIMIT 1
+                ) AS latest_content,
+                (
+                    SELECT m2.sender FROM messages m2
+                    WHERE m2.email = cm.email
+                    ORDER BY m2.id DESC
+                    LIMIT 1
+                ) AS latest_sender,
+                (
+                    SELECT COUNT(*) FROM messages unread
+                    WHERE unread.email = cm.email AND unread.sender = 'user' AND IFNULL(unread.is_read, 0) = 0
+                ) AS unread_count,
+                (
+                    SELECT admin_msg.is_read FROM messages admin_msg
+                    WHERE admin_msg.email = cm.email AND admin_msg.sender = 'admin'
+                    ORDER BY admin_msg.id DESC
+                    LIMIT 1
+                ) AS customer_read
+            FROM conversation_meta cm
+            LEFT JOIN conversation_keys ck ON ck.conversation_id = cm.email
+            LEFT JOIN messages m ON m.email = cm.email
+            GROUP BY cm.email
+            ORDER BY last_active DESC, cm.student_number DESC
+        `);
+
+        res.json(rows.map(row => formatUserSummary(row, baseUrl)));
+    } catch (err) {
+        console.error('Error fetching users:', err);
+        res.status(500).json({ error: err.message });
+    }
+}
+
+app.get(['/api/users', '/support/api/users', '/api/admin/users', '/support/api/admin/users'], (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    usersHandler(req, res);
+});
+
+app.post(['/api/admin/conversation/read', '/support/api/admin/conversation/read'], async (req, res) => {
     if (!requireAdmin(req, res)) return;
     const { email } = req.query;
     if (!email) return res.status(400).json({ error: 'Email required' });
 
-    db.run(`UPDATE messages SET is_read = 1 WHERE email = ? AND sender = 'user'`, [email], function(err) {
-        if (err) return res.status(500).json({ error: err.message });
-        res.json({ ok: true, updated: this.changes || 0 });
-    });
+    try {
+        const result = await dbRun(
+            `UPDATE messages SET is_read = 1 WHERE email = ? AND sender = 'user' AND IFNULL(is_read, 0) = 0`,
+            [email]
+        );
+        broadcastToAdmins({ type: 'conversation_read', email });
+        res.json({ ok: true, updated: result.changes || 0 });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
 });
 
-app.put(['/api/admin/conversation/meta', '/support/api/admin/conversation/meta'], (req, res) => {
+app.put(['/api/admin/conversation/meta', '/support/api/admin/conversation/meta'], async (req, res) => {
     if (!requireAdmin(req, res)) return;
-    const email = String(req.body.email || ''); if (!email) return res.status(400).json({error:'Email required'});
-    const status = ['open','pending','resolved','closed'].includes(req.body.status) ? req.body.status : 'open';
-    const tags = JSON.stringify(Array.isArray(req.body.tags) ? req.body.tags.slice(0,20).map(String) : []);
-    db.run(`INSERT INTO conversation_meta(email,status,tags) VALUES(?,?,?) ON CONFLICT(email) DO UPDATE SET status=excluded.status,tags=excluded.tags,updated_at=CURRENT_TIMESTAMP`, [email,status,tags], err => err ? res.status(500).json({error:err.message}) : res.json({ok:true,status,tags:JSON.parse(tags)}));
+    const email = String(req.body?.email || '').trim();
+    if (!email) return res.status(400).json({ error: 'Email required' });
+
+    try {
+        const existing = await dbGet(`SELECT email, student_number, display_name, status, tags FROM conversation_meta WHERE email = ?`, [email]);
+        if (!existing) {
+            return res.status(404).json({ error: '会话不存在' });
+        }
+
+        const status = req.body.status !== undefined
+            ? (VALID_STATUSES.includes(req.body.status) ? req.body.status : existing.status)
+            : existing.status;
+        const tags = req.body.tags !== undefined
+            ? parseTags(req.body.tags)
+            : parseTags(existing.tags);
+
+        await dbRun(
+            `UPDATE conversation_meta SET status = ?, tags = ?, updated_at = CURRENT_TIMESTAMP WHERE email = ?`,
+            [status, JSON.stringify(tags), email]
+        );
+
+        broadcastToAdmins({ type: 'meta_updated', email, status, tags });
+        res.json({ ok: true, email, status, tags });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
 });
 
-app.delete(['/api/admin/conversation', '/support/api/admin/conversation'], (req, res) => {
+app.delete(['/api/admin/conversation', '/support/api/admin/conversation'], async (req, res) => {
     if (!requireAdmin(req, res)) return;
     const { email } = req.query;
     if (!email) return res.status(400).json({ error: 'Email required' });
 
-    db.run(`DELETE FROM messages WHERE email = ?`, [email], function(err) {
-        if (err) return res.status(500).json({ error: err.message });
-        db.run(`DELETE FROM conversation_meta WHERE email = ?`, [email]);
-        res.json({ ok: true, deleted: this.changes || 0 });
-    });
+    try {
+        // Delete all messages, unread state, status, tags, and user metadata.
+        // Keep conversation_keys intact (including student_number and revoked=0) so old links stay valid
+        // and restore the original student_number when the user messages again.
+        const msgResult = await dbRun(`DELETE FROM messages WHERE email = ?`, [email]);
+        const metaResult = await dbRun(`DELETE FROM conversation_meta WHERE email = ?`, [email]);
+
+        broadcastToAdmins({ type: 'conversation_deleted', email });
+        res.json({
+            ok: true,
+            deleted: msgResult.changes || 0,
+            metaDeleted: metaResult.changes || 0
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
 });
 
+// --- Image Upload ---
 function uploadHandler(req, res) {
     const mimeType = String(req.headers['content-type'] || '').split(';')[0].toLowerCase();
     const ext = IMAGE_TYPES[mimeType];
@@ -359,38 +834,62 @@ function uploadHandler(req, res) {
     fs.writeFile(filePath, req.body, (err) => {
         if (err) return res.status(500).json({ error: err.message });
         cleanupExpiredUploads();
+        let decodedName = 'image';
+        try {
+            decodedName = decodeURIComponent(String(req.headers['x-file-name'] || 'image')).slice(0, 120);
+        } catch {
+            decodedName = String(req.headers['x-file-name'] || 'image').slice(0, 120);
+        }
         res.json({
             type: 'image',
             url: `/uploads/${fileName}`,
-            name: String(req.headers['x-file-name'] || 'image').slice(0, 120),
+            name: decodedName,
             mimeType,
             size: req.body.length
         });
     });
 }
 
-function customerUploadHandler(req, res) {
-    const secret = req.headers['x-conversation-secret'] || req.query.key;
-    validateConversationKey(secret, (err, row) => {
-        if (err) return res.status(500).json({ error: err.message });
+async function customerUploadHandler(req, res) {
+    try {
+        const secret = req.headers['x-conversation-secret'] || req.query.key;
+        const row = await validateConversationKey(secret);
         if (!row) return res.status(401).json({ error: '对话秘钥无效' });
         uploadHandler(req, res);
-    });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
 }
 
-app.post('/api/upload', customerUploadHandler);
-app.post('/support/api/upload', customerUploadHandler);
+app.post(['/api/upload', '/support/api/upload'], customerUploadHandler);
 app.post(['/api/admin/upload', '/support/api/admin/upload'], (req, res) => {
     if (!requireAdmin(req, res)) return;
     uploadHandler(req, res);
 });
 
+// --- Message Content Helpers ---
 function parseMessageContent(content) {
     try {
         const parsed = JSON.parse(content);
-        if (parsed && parsed.type === 'image' && typeof parsed.url === 'string') return parsed;
+        if (parsed && typeof parsed === 'object') {
+            if (parsed.type === 'image' && typeof parsed.url === 'string') {
+                return {
+                    type: 'image',
+                    url: parsed.url,
+                    name: parsed.name || '图片',
+                    replyTo: parsed.replyTo || null
+                };
+            }
+            if (parsed.type === 'text' && typeof parsed.text === 'string') {
+                return {
+                    type: 'text',
+                    text: parsed.text,
+                    replyTo: parsed.replyTo || null
+                };
+            }
+        }
     } catch {}
-    return { type: 'text', text: String(content || '') };
+    return { type: 'text', text: String(content || ''), replyTo: null };
 }
 
 function summarizeContent(content) {
@@ -399,10 +898,17 @@ function summarizeContent(content) {
     return parsed.text || '';
 }
 
-function publicUrl(req, url) {
-    const proto = req.headers['x-forwarded-proto'] || (req.socket.encrypted ? 'https' : 'http');
-    const host = req.headers.host || 'kefu.mewinyou.shop';
-    return `${proto}://${host}${url}`;
+function formatTelegramText(displayName, email, parsed) {
+    const header = displayName && displayName !== email
+        ? `✉️ ${displayName} (${email})`
+        : `✉️ User: ${email}`;
+    const quotePart = parsed.replyTo && parsed.replyTo.preview
+        ? `\n> 引用：${parsed.replyTo.preview}`
+        : '';
+    if (parsed.type === 'image') {
+        return `${header}${quotePart}`;
+    }
+    return `${header}${quotePart}\n\n${parsed.text || ''}`;
 }
 
 function downloadTelegramPhoto(fileUrl) {
@@ -456,40 +962,138 @@ function cleanupExpiredUploads() {
     });
 }
 
-// --- Function to Broadcast to the Web User ---
-function sendToWebUser(email, sender, content) {
-    const msgObj = JSON.stringify({
+// --- Delayed Telegram Alerting (3 minutes unread threshold) ---
+async function sendTelegramAlertForMessage(messageId, baseUrl) {
+    if (sendingTgAlerts.has(messageId)) return;
+    sendingTgAlerts.add(messageId);
+    try {
+        const row = await dbGet(
+            `SELECT m.id, m.email, m.sender, m.content, m.is_read, m.tg_alert_sent, cm.display_name
+             FROM messages m
+             LEFT JOIN conversation_meta cm ON cm.email = m.email
+             WHERE m.id = ?`,
+            [messageId]
+        );
+        if (!row || row.sender !== 'user' || row.is_read || row.tg_alert_sent) {
+            return;
+        }
+
+        // Atomic claim so a message is never notified twice.
+        const claim = await dbRun(
+            `UPDATE messages SET tg_alert_sent = 1 WHERE id = ? AND IFNULL(is_read, 0) = 0 AND IFNULL(tg_alert_sent, 0) = 0`,
+            [messageId]
+        );
+        if (!claim.changes) return;
+
+        const parsed = parseMessageContent(row.content);
+        const text = formatTelegramText(row.display_name, row.email, parsed);
+
+        if (DISABLE_TELEGRAM) {
+            if (TG_MOCK_LOG) {
+                fs.appendFileSync(TG_MOCK_LOG, JSON.stringify({
+                    messageId: row.id,
+                    email: row.email,
+                    displayName: row.display_name,
+                    text,
+                    type: parsed.type,
+                    sentAt: new Date().toISOString()
+                }) + '\n');
+            }
+            return;
+        }
+
+        const effectiveBase = baseUrl || DEFAULT_PUBLIC_BASE_URL;
+        const sentMsg = parsed.type === 'image'
+            ? await bot.sendPhoto(ADMIN_CHAT_ID, `${effectiveBase}${parsed.url}`, { caption: text })
+            : await bot.sendMessage(ADMIN_CHAT_ID, text);
+
+        if (sentMsg && sentMsg.message_id) {
+            await dbRun(`UPDATE messages SET tg_message_id = ? WHERE id = ?`, [String(sentMsg.message_id), messageId]);
+        }
+    } catch (err) {
+        console.error('Error sending delayed Telegram alert:', err);
+    } finally {
+        sendingTgAlerts.delete(messageId);
+    }
+}
+
+function scheduleDelayedTelegramAlert(messageId, baseUrl) {
+    const timer = setTimeout(() => {
+        sendTelegramAlertForMessage(messageId, baseUrl);
+    }, TG_ALERT_DELAY_MS);
+    if (typeof timer.unref === 'function') timer.unref();
+}
+
+async function sweepPendingTelegramAlerts() {
+    try {
+        const delaySeconds = Math.max(1, Math.floor(TG_ALERT_DELAY_MS / 1000));
+        const rows = await dbAll(
+            `SELECT id FROM messages
+             WHERE sender = 'user'
+               AND IFNULL(is_read, 0) = 0
+               AND IFNULL(tg_alert_sent, 0) = 0
+               AND datetime(timestamp) <= datetime('now', '-' || ? || ' seconds')
+             ORDER BY id ASC
+             LIMIT 20`,
+            [delaySeconds]
+        );
+        for (const row of rows) {
+            await sendTelegramAlertForMessage(row.id, DEFAULT_PUBLIC_BASE_URL);
+        }
+    } catch (err) {
+        console.error('Error sweeping delayed Telegram alerts:', err);
+    }
+}
+
+// --- Broadcast to Web Users & Admins ---
+function broadcastMessage({ id, email, sender, content, timestamp, userMeta = null, recreated = false }) {
+    const userPayload = JSON.stringify({
         type: 'message',
-        email: email,
-        sender: sender,
-        content: content,
-        timestamp: new Date().toISOString()
+        id,
+        email,
+        sender,
+        content,
+        timestamp
     });
 
     if (clients.has(email)) {
         clients.get(email).forEach(clientWs => {
             if (clientWs.readyState === WebSocket.OPEN) {
-                clientWs.send(msgObj);
+                clientWs.send(userPayload);
             }
         });
     }
-    
-    // Legacy support for web admin if still open
-    admins.forEach(adminWs => {
-        if (adminWs.readyState === WebSocket.OPEN) {
-            adminWs.send(msgObj);
-        }
+
+    const adminPayload = JSON.stringify({
+        type: 'message',
+        id,
+        email,
+        sender,
+        content,
+        timestamp,
+        userMeta,
+        recreated
     });
+
+    broadcastToAdmins(adminPayload);
 }
 
 // --- WebSocket Logic ---
 wss.on('connection', (ws, req) => {
     let currentEmail = null;
     let isAdmin = false;
+    const baseUrl = getRequestBaseUrl(req);
     activeConnections.add(ws);
 
-    ws.on('message', (message) => {
-        const data = JSON.parse(message);
+    ws.on('message', async (rawMessage) => {
+        let data;
+        try {
+            data = JSON.parse(rawMessage);
+        } catch {
+            return;
+        }
+        if (!data || typeof data !== 'object') return;
+        if (data.type === 'ping') return;
 
         if (data.type === 'auth') {
             if (data.role === 'admin') {
@@ -500,9 +1104,11 @@ wss.on('connection', (ws, req) => {
                 }
                 isAdmin = true;
                 admins.add(ws);
+                ws.send(JSON.stringify({ type: 'auth_ok', role: 'admin' }));
             } else if (data.role === 'user') {
-                validateConversationKey(data.secret, (err, keyRow) => {
-                    if (err || !keyRow) {
+                try {
+                    const keyRow = await validateConversationKey(data.secret);
+                    if (!keyRow) {
                         ws.send(JSON.stringify({ type: 'auth_error', message: '对话秘钥无效' }));
                         ws.close();
                         return;
@@ -513,50 +1119,82 @@ wss.on('connection', (ws, req) => {
                         clients.set(currentEmail, new Set());
                     }
                     clients.get(currentEmail).add(ws);
-                });
+                } catch (err) {
+                    console.error('WS user auth error:', err);
+                    ws.send(JSON.stringify({ type: 'auth_error', message: '验证失败' }));
+                    ws.close();
+                }
             }
-        } 
-        else if (data.type === 'message') {
-            const content = data.content;
+        } else if (data.type === 'message') {
+            const content = typeof data.content === 'string' ? data.content : '';
             const targetEmail = isAdmin ? data.targetEmail : currentEmail;
             const sender = isAdmin ? 'admin' : 'user';
 
-            if (!targetEmail) return;
+            if (!targetEmail || !content.trim()) return;
 
-            // Broadcast visually first
-            sendToWebUser(targetEmail, sender, content);
+            try {
+                if (sender === 'user') {
+                    // Auto-recreate deleted user with their original student_number when they message via old link.
+                    const { meta, recreated } = await ensureConversationMetaForUser(targetEmail);
+                    const inserted = await dbRun(
+                        `INSERT INTO messages (email, sender, content, is_read, tg_alert_sent) VALUES (?, 'user', ?, 0, 0)`,
+                        [targetEmail, content]
+                    );
+                    await dbRun(`UPDATE conversation_meta SET updated_at = CURRENT_TIMESTAMP WHERE email = ?`, [targetEmail]);
+                    const savedRow = await dbGet(`SELECT id, timestamp FROM messages WHERE id = ?`, [inserted.lastID]);
+                    const isoTs = toIsoTimestamp(savedRow?.timestamp) || new Date().toISOString();
 
-            // Forward to Telegram if the user sent it
-            if (sender === 'user') {
-                const parsedContent = parseMessageContent(content);
-                db.run(`INSERT INTO messages (email, sender, content, is_read) VALUES (?, ?, ?, 0)`, [targetEmail, sender, content], function(err) {
-                    if (err) return console.error(err);
+                    const userMeta = meta ? formatUserSummary({
+                        ...meta,
+                        last_active: isoTs,
+                        last_message_at: isoTs,
+                        latest_content: content,
+                        latest_sender: 'user'
+                    }, baseUrl) : null;
 
-                    const localMessageId = this.lastID;
-                    // Delay notification until the conversation remains unseen for 3 minutes.
-                    setTimeout(() => db.get(`SELECT is_read FROM messages WHERE id=?`, [localMessageId], (e, row) => {
-                        if (e || !row || row.is_read) return;
-                        const sendToTelegram = parsedContent.type === 'image'
-                            ? bot.sendPhoto(ADMIN_CHAT_ID, publicUrl(req, parsedContent.url), { caption: `✉️ User: ${targetEmail}` })
-                            : bot.sendMessage(ADMIN_CHAT_ID, `✉️ User: ${targetEmail}\n\n${content}`);
-                        sendToTelegram.then(sentMsg => db.run(`UPDATE messages SET tg_message_id=? WHERE id=?`, [String(sentMsg.message_id), localMessageId])).catch(err => console.error('Error sending delayed TG:', err));
-                    }), 180000);
-                });
-            } else {
-                // If it came from the web admin (legacy)
-                db.run(`INSERT INTO messages (email, sender, content, is_read) VALUES (?, ?, ?, 0)`, [targetEmail, 'admin', content], function(err) {
-                    if (err) return console.error(err);
-                });
+                    broadcastMessage({
+                        id: inserted.lastID,
+                        email: targetEmail,
+                        sender: 'user',
+                        content,
+                        timestamp: isoTs,
+                        userMeta,
+                        recreated
+                    });
+
+                    // Notify Telegram only if unseen for 3 full minutes.
+                    scheduleDelayedTelegramAlert(inserted.lastID, baseUrl);
+                } else {
+                    // Admin reply: ensure conversation exists, mark customer messages read, save & broadcast.
+                    await ensureConversationMetaForUser(targetEmail);
+                    await dbRun(`UPDATE messages SET is_read = 1 WHERE email = ? AND sender = 'user' AND IFNULL(is_read, 0) = 0`, [targetEmail]);
+                    const inserted = await dbRun(
+                        `INSERT INTO messages (email, sender, content, is_read, tg_alert_sent) VALUES (?, 'admin', ?, 0, 1)`,
+                        [targetEmail, content]
+                    );
+                    await dbRun(`UPDATE conversation_meta SET updated_at = CURRENT_TIMESTAMP WHERE email = ?`, [targetEmail]);
+                    const savedRow = await dbGet(`SELECT id, timestamp FROM messages WHERE id = ?`, [inserted.lastID]);
+                    const isoTs = toIsoTimestamp(savedRow?.timestamp) || new Date().toISOString();
+
+                    broadcastMessage({
+                        id: inserted.lastID,
+                        email: targetEmail,
+                        sender: 'admin',
+                        content,
+                        timestamp: isoTs
+                    });
+                }
+            } catch (err) {
+                console.error('WS message handling error:', err);
             }
         } else if (data.type === 'read_receipt') {
             if (currentEmail) {
-                db.run(`UPDATE messages SET is_read = 1 WHERE email = ? AND sender = 'admin'`, [currentEmail], () => {
-                    admins.forEach(adminWs => {
-                        if (adminWs.readyState === WebSocket.OPEN) {
-                            adminWs.send(JSON.stringify({ type: 'customer_read', email: currentEmail }));
-                        }
-                    });
-                });
+                try {
+                    await dbRun(`UPDATE messages SET is_read = 1 WHERE email = ? AND sender = 'admin' AND IFNULL(is_read, 0) = 0`, [currentEmail]);
+                    broadcastToAdmins({ type: 'customer_read', email: currentEmail });
+                } catch (err) {
+                    console.error('WS read_receipt error:', err);
+                }
             }
         }
     });
@@ -574,67 +1212,81 @@ wss.on('connection', (ws, req) => {
     });
 });
 
-// --- Error Logging Setup ---
-console.error = (...args) => {
-    require('fs').appendFileSync(path.join(__dirname, 'error.log'), new Date().toISOString() + ': ' + args.join(' ') + '\n');
-};
+// --- Telegram Incoming Message Handler (Admin replying via Telegram) ---
+if (bot) {
+    bot.on('message', async (msg) => {
+        if (String(msg.chat.id) !== String(ADMIN_CHAT_ID)) return;
 
-// --- Telegram Incoming Message Handler (You replying to user) ---
-bot.on('message', (msg) => {
-    if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
-
-    if (msg.reply_to_message) {
-        const replyToId = msg.reply_to_message.message_id.toString();
-        
-        db.get(`SELECT email FROM messages WHERE tg_message_id = ?`, [replyToId], (err, row) => {
-            if (err) return console.error(err);
-            if (row && row.email) {
+        if (msg.reply_to_message) {
+            const replyToId = String(msg.reply_to_message.message_id);
+            try {
+                const row = await dbGet(`SELECT email FROM messages WHERE tg_message_id = ?`, [replyToId]);
+                if (!row || !row.email) {
+                    bot.sendMessage(ADMIN_CHAT_ID, '⚠️ 未找到对应的客户会话（可能已被删除）。');
+                    return;
+                }
                 const targetEmail = row.email;
-                let adminReply = msg.text;
                 if (msg.photo && msg.photo.length > 0) {
                     const largestPhoto = msg.photo[msg.photo.length - 1];
                     const caption = msg.caption || '';
-                    bot.getFileLink(largestPhoto.file_id)
-                        .then(downloadTelegramPhoto)
-                        .then((localUrl) => {
-                            const imageContent = JSON.stringify({
-                                type: 'image',
-                                url: localUrl,
-                                name: caption || '客服图片'
-                            });
-                            saveAdminReply(targetEmail, imageContent);
-                        })
-                        .catch(err => console.error('Error getting TG photo:', err));
+                    const fileUrl = await bot.getFileLink(largestPhoto.file_id);
+                    const localUrl = await downloadTelegramPhoto(fileUrl);
+                    const imageContent = JSON.stringify({
+                        type: 'image',
+                        url: localUrl,
+                        name: caption || '客服图片'
+                    });
+                    await saveAdminReply(targetEmail, imageContent);
                     return;
                 }
-                if (!adminReply) return;
-
-                saveAdminReply(targetEmail, adminReply);
-            } else {
-                bot.sendMessage(ADMIN_CHAT_ID, "⚠️ Could not find the associated user for that specific message.");
+                if (msg.text) {
+                    await saveAdminReply(targetEmail, msg.text);
+                }
+            } catch (err) {
+                console.error('Error handling TG reply:', err);
             }
-        });
-    } else {
-        if (msg.text && !msg.text.startsWith('/')) {
-             bot.sendMessage(ADMIN_CHAT_ID, "ℹ️ You must **Reply** to the user's specific forwarded message in here so I know which customer to send your text back to.");
+        } else if (msg.text && !msg.text.startsWith('/')) {
+            bot.sendMessage(ADMIN_CHAT_ID, 'ℹ️ 请直接「回复」转发过来的客户消息，以便系统准确路由到对应学员。');
         }
-    }
-});
+    });
 
-function saveAdminReply(targetEmail, adminReply) {
-    db.run(`INSERT INTO messages (email, sender, content, is_read) VALUES (?, ?, ?, 0)`, [targetEmail, 'admin', adminReply], function(err) {
-        if (err) return console.error(err);
-
-        sendToWebUser(targetEmail, 'admin', adminReply);
+    bot.onText(/\/start/, (msg) => {
+        bot.sendMessage(msg.chat.id, '🤖 客服中继机器人已在线。当学员消息满 3 分钟未在后台查看时，系统会在这里通知你，直接回复该消息即可回传给学员。');
     });
 }
 
-// Basic start command just for the bot itself
-bot.onText(/\/start/, (msg) => {
-    bot.sendMessage(msg.chat.id, "🤖 Support Relay Bot is active. When a user sends a message on the website, it will appear here. Simply click/tap 'Reply' on their message to respond to them!");
-});
+async function saveAdminReply(targetEmail, adminReply) {
+    await ensureConversationMetaForUser(targetEmail);
+    await dbRun(`UPDATE messages SET is_read = 1 WHERE email = ? AND sender = 'user' AND IFNULL(is_read, 0) = 0`, [targetEmail]);
+    const inserted = await dbRun(
+        `INSERT INTO messages (email, sender, content, is_read, tg_alert_sent) VALUES (?, 'admin', ?, 0, 1)`,
+        [targetEmail, adminReply]
+    );
+    await dbRun(`UPDATE conversation_meta SET updated_at = CURRENT_TIMESTAMP WHERE email = ?`, [targetEmail]);
+    const savedRow = await dbGet(`SELECT id, timestamp FROM messages WHERE id = ?`, [inserted.lastID]);
+    const isoTs = toIsoTimestamp(savedRow?.timestamp) || new Date().toISOString();
 
-const PORT = 19999;
-server.listen(PORT, () => {
-    console.log(`Server running on port ${PORT}`);
-});
+    broadcastMessage({
+        id: inserted.lastID,
+        email: targetEmail,
+        sender: 'admin',
+        content: adminReply,
+        timestamp: isoTs
+    });
+}
+
+// --- Boot after Safe Migration ---
+migrateDatabase()
+    .then(() => {
+        const sweepIntervalMs = Math.min(30000, Math.max(500, Math.floor(TG_ALERT_DELAY_MS / 2)));
+        const sweeper = setInterval(sweepPendingTelegramAlerts, sweepIntervalMs);
+        if (typeof sweeper.unref === 'function') sweeper.unref();
+
+        server.listen(PORT, () => {
+            console.log(`Server running on port ${PORT}`);
+        });
+    })
+    .catch((err) => {
+        console.error('Database migration failed:', err);
+        process.exit(1);
+    });
