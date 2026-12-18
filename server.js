@@ -59,7 +59,7 @@ const db = new sqlite3.Database(dbPath, (err) => {
             tg_message_id TEXT,
             is_read INTEGER DEFAULT 0
         )`);
-        db.run(`CREATE TABLE IF NOT EXISTS conversation_meta (email TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'open', tags TEXT NOT NULL DEFAULT '[]', updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`);
+        db.run(`CREATE TABLE IF NOT EXISTS conversation_meta (email TEXT PRIMARY KEY, display_name TEXT, status TEXT NOT NULL DEFAULT 'open', tags TEXT NOT NULL DEFAULT '[]', updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`);
         db.run(`CREATE TABLE IF NOT EXISTS conversation_keys (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             secret TEXT NOT NULL UNIQUE,
@@ -202,11 +202,14 @@ app.post(['/api/admin/conversation-key', '/support/api/admin/conversation-key'],
 
     const secret = createConversationSecret();
     const conversationId = createConversationId();
+    db.get(`SELECT MAX(CAST(REPLACE(display_name, '学员', '') AS INTEGER)) AS n FROM conversation_meta WHERE display_name LIKE '学员%'`, (nameErr, nameRow) => {
+    const displayName = `学员${Number(nameRow?.n || 0) + 1}`;
     db.run(
         `INSERT INTO conversation_keys (secret, conversation_id) VALUES (?, ?)`,
         [secret, conversationId],
         function(err) {
             if (err) return res.status(500).json({ error: err.message });
+            db.run(`INSERT OR IGNORE INTO conversation_meta(email, display_name) VALUES (?, ?)`, [conversationId, displayName]);
             const proto = req.headers['x-forwarded-proto'] || (req.socket.encrypted ? 'https' : 'http');
             const host = req.headers.host || 'kefu.mewinyou.shop';
             res.json({
@@ -217,6 +220,7 @@ app.post(['/api/admin/conversation-key', '/support/api/admin/conversation-key'],
             });
         }
     );
+    });
 });
 
 app.post(['/api/conversation-key/verify', '/support/api/conversation-key/verify'], (req, res) => {
@@ -337,6 +341,7 @@ app.delete(['/api/admin/conversation', '/support/api/admin/conversation'], (req,
 
     db.run(`DELETE FROM messages WHERE email = ?`, [email], function(err) {
         if (err) return res.status(500).json({ error: err.message });
+        db.run(`DELETE FROM conversation_meta WHERE email = ?`, [email]);
         res.json({ ok: true, deleted: this.changes || 0 });
     });
 });
