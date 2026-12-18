@@ -7,7 +7,15 @@ const fs = require('fs');
 const https = require('https');
 const crypto = require('crypto');
 const TelegramBot = require('node-telegram-bot-api');
-const webpush = require('web-push');
+let webpushModule = null;
+
+async function getWebPush() {
+    if (!webpushModule) {
+        const mod = await import('web-push');
+        webpushModule = mod.default || mod;
+    }
+    return webpushModule;
+}
 
 // --- Configuration ---
 const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN;
@@ -357,6 +365,7 @@ async function migrateDatabase() {
 }
 
 async function initVapidKeys() {
+    const webpush = await getWebPush();
     let pub = process.env.VAPID_PUBLIC_KEY || '';
     let priv = process.env.VAPID_PRIVATE_KEY || '';
     if (!pub || !priv) {
@@ -436,6 +445,7 @@ async function sendWebPushToTargets(role, email, payload) {
                 keys: { p256dh: row.p256dh, auth: row.auth }
             };
             try {
+                const webpush = await getWebPush();
                 await webpush.sendNotification(subscription, body, { TTL: 86400, urgency: 'high' });
                 sent += 1;
             } catch (err) {
