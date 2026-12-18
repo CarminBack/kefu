@@ -7,15 +7,21 @@ const fs = require('fs');
 const https = require('https');
 const crypto = require('crypto');
 const TelegramBot = require('node-telegram-bot-api');
+const webpush = require('web-push');
 
 // --- Configuration ---
 const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN;
 const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID;
 const DISABLE_TELEGRAM = process.env.DISABLE_TELEGRAM === '1';
+const DISABLE_WEBPUSH = process.env.DISABLE_WEBPUSH === '1';
 const TG_MOCK_LOG = process.env.TG_MOCK_LOG || '';
+const PUSH_MOCK_LOG = process.env.PUSH_MOCK_LOG || '';
+const VAPID_SUBJECT = process.env.VAPID_SUBJECT || 'mailto:support@kefu.mewinyou.shop';
 const TG_ALERT_DELAY_MS = Math.max(100, Number(process.env.TG_ALERT_DELAY_MS || 180000));
 const DEFAULT_PUBLIC_BASE_URL = process.env.PUBLIC_BASE_URL || 'https://kefu.mewinyou.shop';
 const PORT = Number(process.env.PORT || 19999);
+let vapidPublicKey = '';
+let vapidPrivateKey = '';
 
 if (!DISABLE_TELEGRAM && (!TELEGRAM_TOKEN || !ADMIN_CHAT_ID)) {
     throw new Error('TELEGRAM_TOKEN and ADMIN_CHAT_ID environment variables are required.');
@@ -184,6 +190,23 @@ async function migrateDatabase() {
         value INTEGER NOT NULL
     )`);
 
+    await dbRun(`CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )`);
+
+    await dbRun(`CREATE TABLE IF NOT EXISTS push_subscriptions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        role TEXT NOT NULL,
+        email TEXT,
+        endpoint TEXT NOT NULL UNIQUE,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
+        user_agent TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`);
+
     // 1. Safe column additions for existing tables
     const msgCols = await getTableColumns('messages');
     let addedTgAlertSent = false;
@@ -327,6 +350,135 @@ async function migrateDatabase() {
     await dbRun(`CREATE UNIQUE INDEX IF NOT EXISTS idx_conversation_meta_student_number ON conversation_meta(student_number) WHERE student_number IS NOT NULL`);
     await dbRun(`CREATE INDEX IF NOT EXISTS idx_messages_email_id ON messages(email, id)`);
     await dbRun(`CREATE INDEX IF NOT EXISTS idx_messages_unread_alert ON messages(sender, is_read, tg_alert_sent)`);
+    await dbRun(`CREATE INDEX IF NOT EXISTS idx_push_subscriptions_role_email ON push_subscriptions(role, email)`);
+
+    // 9. Initialize or load persistent VAPID keys for Web Push
+    await initVapidKeys();
+}
+
+async function initVapidKeys() {
+    let pub = process.env.VAPID_PUBLIC_KEY || '';
+    let priv = process.env.VAPID_PRIVATE_KEY || '';
+    if (!pub || !priv) {
+        const pubRow = await dbGet(`SELECT value FROM app_settings WHERE key = 'vapid_public_key'`);
+        const privRow = await dbGet(`SELECT value FROM app_settings WHERE key = 'vapid_private_key'`);
+        if (pubRow?.value && privRow?.value) {
+            pub = pubRow.value;
+            priv = privRow.value;
+        } else {
+            const generated = webpush.generateVAPIDKeys();
+            pub = generated.publicKey;
+            priv = generated.privateKey;
+            await dbRun(`INSERT INTO app_settings (key, value) VALUES ('vapid_public_key', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, [pub]);
+            await dbRun(`INSERT INTO app_settings (key, value) VALUES ('vapid_private_key', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, [priv]);
+        }
+    }
+    vapidPublicKey = pub;
+    vapidPrivateKey = priv;
+    webpush.setVapidDetails(VAPID_SUBJECT, vapidPublicKey, vapidPrivateKey);
+}
+
+function isValidPushSubscription(sub) {
+    return Boolean(
+        sub &&
+        typeof sub.endpoint === 'string' &&
+        sub.endpoint.startsWith('https://') &&
+        sub.keys &&
+        typeof sub.keys.p256dh === 'string' &&
+        sub.keys.p256dh.length > 10 &&
+        typeof sub.keys.auth === 'string' &&
+        sub.keys.auth.length > 6
+    );
+}
+
+async function savePushSubscription({ role, email = null, subscription, userAgent = '' }) {
+    await dbRun(
+        `INSERT INTO push_subscriptions (role, email, endpoint, p256dh, auth, user_agent, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+         ON CONFLICT(endpoint) DO UPDATE SET
+            role = excluded.role,
+            email = excluded.email,
+            p256dh = excluded.p256dh,
+            auth = excluded.auth,
+            user_agent = excluded.user_agent,
+            updated_at = CURRENT_TIMESTAMP`,
+        [role, email, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth, String(userAgent || '').slice(0, 240)]
+    );
+}
+
+async function sendWebPushToTargets(role, email, payload) {
+    try {
+        const rows = role === 'admin'
+            ? await dbAll(`SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE role = 'admin'`)
+            : await dbAll(`SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE role = 'user' AND email = ?`, [email]);
+
+        if (!rows.length) return { sent: 0, total: 0 };
+
+        const body = JSON.stringify(payload);
+        let sent = 0;
+
+        await Promise.all(rows.map(async (row) => {
+            if (DISABLE_WEBPUSH) {
+                sent += 1;
+                if (PUSH_MOCK_LOG) {
+                    fs.appendFileSync(PUSH_MOCK_LOG, JSON.stringify({
+                        role,
+                        email,
+                        endpoint: row.endpoint,
+                        payload,
+                        sentAt: new Date().toISOString()
+                    }) + '\n');
+                }
+                return;
+            }
+            const subscription = {
+                endpoint: row.endpoint,
+                keys: { p256dh: row.p256dh, auth: row.auth }
+            };
+            try {
+                await webpush.sendNotification(subscription, body, { TTL: 86400, urgency: 'high' });
+                sent += 1;
+            } catch (err) {
+                const status = err && (err.statusCode || err.status);
+                if (status === 404 || status === 410 || status === 403) {
+                    await dbRun(`DELETE FROM push_subscriptions WHERE id = ?`, [row.id]).catch(() => {});
+                } else {
+                    console.error('Web Push send error:', status || '', err?.message || err);
+                }
+            }
+        }));
+
+        return { sent, total: rows.length };
+    } catch (err) {
+        console.error('Error dispatching Web Push:', err);
+        return { sent: 0, total: 0 };
+    }
+}
+
+async function notifyAdminPushForMessage(email, displayName, content) {
+    const preview = summarizeContent(content).slice(0, 120) || '收到一条新消息';
+    await sendWebPushToTargets('admin', null, {
+        title: `${displayName || email} 发来新消息`,
+        body: preview,
+        url: `/carmin?chat=${encodeURIComponent(email)}`,
+        tag: `kefu-admin-${email}`,
+        role: 'admin',
+        email
+    });
+}
+
+async function notifyUserPushForReply(email, content) {
+    const keyRow = await dbGet(`SELECT secret FROM conversation_keys WHERE conversation_id = ?`, [email]);
+    const preview = summarizeContent(content).slice(0, 120) || '客服发来一条新回复';
+    const url = keyRow?.secret ? `/?key=${encodeURIComponent(keyRow.secret)}` : '/';
+    await sendWebPushToTargets('user', email, {
+        title: '专属客服回复了你',
+        body: preview,
+        url,
+        tag: `kefu-user-${email}`,
+        role: 'user',
+        email
+    });
 }
 
 async function allocateNextStudentNumberLocked() {
@@ -478,6 +630,13 @@ function sendHtmlNoCache(res, fileName) {
     res.setHeader('Expires', '0');
     res.sendFile(path.join(__dirname, 'public', fileName));
 }
+
+app.get('/sw.js', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Service-Worker-Allowed', '/');
+    res.type('application/javascript');
+    res.sendFile(path.join(__dirname, 'public', 'sw.js'));
+});
 
 app.get('/', (req, res) => sendHtmlNoCache(res, 'index.html'));
 app.get('/index.html', (req, res) => sendHtmlNoCache(res, 'index.html'));
@@ -874,6 +1033,7 @@ app.delete(['/api/admin/conversation', '/support/api/admin/conversation'], async
         // and restore the original student_number when the user messages again.
         const msgResult = await dbRun(`DELETE FROM messages WHERE email = ?`, [email]);
         const metaResult = await dbRun(`DELETE FROM conversation_meta WHERE email = ?`, [email]);
+        await dbRun(`DELETE FROM push_subscriptions WHERE role = 'user' AND email = ?`, [email]);
 
         broadcastToAdmins({ type: 'conversation_deleted', email });
         res.json({
@@ -881,6 +1041,89 @@ app.delete(['/api/admin/conversation', '/support/api/admin/conversation'], async
             deleted: msgResult.changes || 0,
             metaDeleted: metaResult.changes || 0
         });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// --- Web Push Subscription Endpoints ---
+app.get(['/api/push/public-key', '/support/api/push/public-key'], (req, res) => {
+    res.json({ ok: true, publicKey: vapidPublicKey });
+});
+
+app.post(['/api/admin/push/subscribe', '/support/api/admin/push/subscribe'], async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const subscription = req.body?.subscription || req.body;
+    if (!isValidPushSubscription(subscription)) {
+        return res.status(400).json({ error: '无效的推送订阅数据' });
+    }
+    try {
+        await savePushSubscription({
+            role: 'admin',
+            email: null,
+            subscription,
+            userAgent: req.headers['user-agent'] || ''
+        });
+        res.json({ ok: true });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.post(['/api/admin/push/unsubscribe', '/support/api/admin/push/unsubscribe'], async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const endpoint = String(req.body?.endpoint || '').trim();
+    if (!endpoint) return res.status(400).json({ error: 'Endpoint required' });
+    try {
+        await dbRun(`DELETE FROM push_subscriptions WHERE role = 'admin' AND endpoint = ?`, [endpoint]);
+        res.json({ ok: true });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.post(['/api/admin/push/test', '/support/api/admin/push/test'], async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const result = await sendWebPushToTargets('admin', null, {
+        title: '客服工作台离线推送已就绪',
+        body: '即使切到后台或关闭浏览器，有新消息时也会在这里提醒你。',
+        url: '/carmin',
+        tag: 'kefu-admin-test',
+        role: 'admin',
+        forceShow: true
+    });
+    res.json({ ok: true, ...result });
+});
+
+app.post(['/api/push/subscribe', '/support/api/push/subscribe'], async (req, res) => {
+    try {
+        const secret = req.body?.secret || req.headers['x-conversation-secret'];
+        const keyRow = await validateConversationKey(secret);
+        if (!keyRow) return res.status(401).json({ error: '对话秘钥无效' });
+
+        const subscription = req.body?.subscription || req.body;
+        if (!isValidPushSubscription(subscription)) {
+            return res.status(400).json({ error: '无效的推送订阅数据' });
+        }
+
+        await savePushSubscription({
+            role: 'user',
+            email: keyRow.conversation_id,
+            subscription,
+            userAgent: req.headers['user-agent'] || ''
+        });
+        res.json({ ok: true });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.post(['/api/push/unsubscribe', '/support/api/push/unsubscribe'], async (req, res) => {
+    const endpoint = String(req.body?.endpoint || '').trim();
+    if (!endpoint) return res.status(400).json({ error: 'Endpoint required' });
+    try {
+        await dbRun(`DELETE FROM push_subscriptions WHERE role = 'user' AND endpoint = ?`, [endpoint]);
+        res.json({ ok: true });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -1228,6 +1471,9 @@ wss.on('connection', (ws, req) => {
                         recreated
                     });
 
+                    // Send immediate Web Push to subscribed admin devices (works in background/closed browser).
+                    notifyAdminPushForMessage(targetEmail, userMeta?.display_name || targetEmail, content);
+
                     // Notify Telegram only if unseen for 3 full minutes.
                     scheduleDelayedTelegramAlert(inserted.lastID, baseUrl);
                 } else {
@@ -1249,6 +1495,9 @@ wss.on('connection', (ws, req) => {
                         content,
                         timestamp: isoTs
                     });
+
+                    // Send immediate Web Push to subscribed customer devices.
+                    notifyUserPushForReply(targetEmail, content);
                 }
             } catch (err) {
                 console.error('WS message handling error:', err);
@@ -1339,6 +1588,8 @@ async function saveAdminReply(targetEmail, adminReply) {
         content: adminReply,
         timestamp: isoTs
     });
+
+    notifyUserPushForReply(targetEmail, adminReply);
 }
 
 // --- Boot after Safe Migration ---

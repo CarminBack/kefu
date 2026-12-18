@@ -6,6 +6,13 @@
     <title>客服工作台</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
     <link rel="shortcut icon" href="/favicon.svg">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+    <link rel="manifest" href="/manifest-admin.json">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <meta name="apple-mobile-web-app-title" content="客服工作台">
+    <meta name="theme-color" content="#5e6ad2">
     <style>
         :root {
             --app-height: 100dvh;
@@ -317,6 +324,31 @@
             border-color: var(--accent-border);
             background: var(--accent-soft);
             color: var(--accent-hover);
+        }
+
+        .pwa-tip-banner {
+            display: none;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 9px 12px;
+            background: #eef0ff;
+            border-bottom: 1px solid #c7ceff;
+            color: #3730a3;
+            font-size: 12px;
+            line-height: 1.45;
+            flex-shrink: 0;
+        }
+        .pwa-tip-banner.show { display: flex; }
+        .pwa-tip-close {
+            border: none;
+            background: transparent;
+            color: #4f46e5;
+            font-size: 16px;
+            line-height: 1;
+            cursor: pointer;
+            padding: 0 2px;
+            flex-shrink: 0;
         }
 
         /* 生成秘钥区域 */
@@ -1750,9 +1782,14 @@
                     <span class="workspace-name">客服工作台</span>
                 </div>
                 <div class="header-actions">
+                    <button class="icon-pill-btn" id="push-btn" onclick="handlePushButtonClick()">开启推送</button>
                     <button class="icon-pill-btn active" id="notify-btn" onclick="toggleSoundAlerts()">提示音已开</button>
                     <button class="icon-pill-btn" onclick="logout()">退出</button>
                 </div>
+            </div>
+            <div class="pwa-tip-banner" id="pwa-tip-banner">
+                <span id="pwa-tip-text"></span>
+                <button class="pwa-tip-close" onclick="dismissPwaTip()" aria-label="关闭">&times;</button>
             </div>
 
             <div class="action-panel">
@@ -2122,9 +2159,182 @@
         function enterWorkspace() {
             document.getElementById('login-screen').style.display = 'none';
             appShell.classList.add('visible');
-            loadUsers();
+            initPwaAndPush();
+            loadUsers().then(() => {
+                const targetChat = new URLSearchParams(window.location.search).get('chat');
+                if (targetChat && usersData.some(u => u.email === targetChat)) {
+                    openChat(targetChat);
+                }
+            });
             initWebSocket();
             updateAlertButton();
+        }
+
+        // --- PWA & Web Push (Background / Closed-Browser Notifications) ---
+        let swRegistration = null;
+        let pushSubscribed = false;
+
+        function isIosDevice() {
+            return /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+                (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+        }
+
+        function isStandalonePwa() {
+            return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+        }
+
+        function urlBase64ToUint8Array(base64String) {
+            const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+            const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+            const rawData = atob(base64);
+            const output = new Uint8Array(rawData.length);
+            for (let i = 0; i < rawData.length; i++) output[i] = rawData.charCodeAt(i);
+            return output;
+        }
+
+        function showIosPwaTipIfNeeded() {
+            if (!isIosDevice() || isStandalonePwa()) return;
+            if (localStorage.getItem('kefu_admin_pwa_tip_dismissed') === '1') return;
+            const banner = document.getElementById('pwa-tip-banner');
+            const textEl = document.getElementById('pwa-tip-text');
+            if (!banner || !textEl) return;
+            const isChromeIos = /CriOS/i.test(navigator.userAgent);
+            textEl.textContent = isChromeIos
+                ? 'iPhone 后台/关浏览器收推送：请改用 Safari 打开本页 → 点「分享」→「添加到主屏幕」，再从桌面图标打开开启推送。'
+                : '点底部「分享」→「添加到主屏幕」，从桌面图标打开即可开启后台与锁屏离线消息推送。';
+            banner.classList.add('show');
+        }
+
+        function dismissPwaTip() {
+            localStorage.setItem('kefu_admin_pwa_tip_dismissed', '1');
+            document.getElementById('pwa-tip-banner')?.classList.remove('show');
+        }
+
+        function updatePushButton() {
+            const btn = document.getElementById('push-btn');
+            if (!btn) return;
+            if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+                btn.style.display = isIosDevice() && !isStandalonePwa() ? 'inline-block' : 'none';
+                btn.classList.remove('active');
+                btn.textContent = '离线推送';
+                return;
+            }
+            btn.style.display = 'inline-block';
+            if ('Notification' in window && Notification.permission === 'denied') {
+                btn.classList.remove('active');
+                btn.textContent = '推送禁用';
+                return;
+            }
+            btn.classList.toggle('active', pushSubscribed);
+            btn.textContent = pushSubscribed ? '推送已开' : '开启推送';
+        }
+
+        async function initPwaAndPush() {
+            showIosPwaTipIfNeeded();
+            updatePushButton();
+            if (!('serviceWorker' in navigator)) return;
+
+            navigator.serviceWorker.addEventListener('message', (event) => {
+                if (event.data && event.data.type === 'open_chat' && event.data.email) {
+                    openChat(event.data.email);
+                }
+            });
+
+            try {
+                swRegistration = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+                await navigator.serviceWorker.ready;
+                if ('PushManager' in window) {
+                    const existing = await swRegistration.pushManager.getSubscription();
+                    if (existing) {
+                        pushSubscribed = true;
+                        await syncAdminPushSubscription(existing);
+                    } else if ('Notification' in window && Notification.permission === 'granted') {
+                        await subscribeAdminPush(true);
+                    }
+                }
+            } catch (e) {
+                console.error('SW/Push init error:', e);
+            }
+            updatePushButton();
+        }
+
+        async function syncAdminPushSubscription(subscription) {
+            await fetch('/support/api/admin/push/subscribe', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
+                body: JSON.stringify({ subscription })
+            });
+        }
+
+        async function subscribeAdminPush(silent) {
+            if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+                if (!silent) {
+                    if (isIosDevice() && !isStandalonePwa()) {
+                        showToast('请用 Safari 将本页「添加到主屏幕」后再开启离线推送');
+                    } else {
+                        showToast('当前浏览器不支持后台 Web Push 推送');
+                    }
+                }
+                return false;
+            }
+
+            if ('Notification' in window && Notification.permission === 'default') {
+                const perm = await Notification.requestPermission();
+                if (perm !== 'granted') {
+                    updatePushButton();
+                    if (!silent) showToast('未授予通知权限，无法开启离线推送');
+                    return false;
+                }
+            } else if ('Notification' in window && Notification.permission === 'denied') {
+                updatePushButton();
+                if (!silent) showToast('通知权限已被浏览器拦截，请在网站设置中开启');
+                return false;
+            }
+
+            if (!swRegistration) {
+                swRegistration = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+            }
+            await navigator.serviceWorker.ready;
+
+            const keyRes = await fetch('/support/api/push/public-key', { credentials: 'include' });
+            const keyData = await keyRes.json();
+            if (!keyData?.publicKey) throw new Error('Missing VAPID key');
+
+            let subscription = await swRegistration.pushManager.getSubscription();
+            if (!subscription) {
+                subscription = await swRegistration.pushManager.subscribe({
+                    userVisibleOnly: true,
+                    applicationServerKey: urlBase64ToUint8Array(keyData.publicKey)
+                });
+            }
+
+            await syncAdminPushSubscription(subscription);
+            pushSubscribed = true;
+            updatePushButton();
+            return true;
+        }
+
+        async function handlePushButtonClick() {
+            unlockAlertAudioSync();
+            try {
+                if (pushSubscribed) {
+                    const res = await fetch('/support/api/admin/push/test', {
+                        method: 'POST',
+                        credentials: 'include'
+                    });
+                    if (res.ok) showToast('已发送一条测试推送，请注意系统通知栏');
+                    return;
+                }
+                const ok = await subscribeAdminPush(false);
+                if (ok) {
+                    showToast('离线推送已开启！后台/关浏览器也能收到系统提醒');
+                    fetch('/support/api/admin/push/test', { method: 'POST', credentials: 'include' }).catch(() => {});
+                }
+            } catch (e) {
+                console.error('Push subscribe error:', e);
+                showToast('开启推送失败，请检查网络或浏览器通知设置');
+            }
         }
 
         // --- Alerts & Notifications (Mobile Chrome & iOS WKWebView reliable playback) ---
