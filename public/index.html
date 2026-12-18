@@ -651,6 +651,12 @@
             if (e.key === 'Escape') closeImageModal();
         });
 
+        window.addEventListener('focus', () => {
+            if (ws && ws.readyState === WebSocket.OPEN && visitorId) {
+                ws.send(JSON.stringify({ type: 'read_receipt' }));
+            }
+        });
+
         document.addEventListener('visibilitychange', () => {
             updateAlertButton();
             if (document.visibilityState === 'visible' && ws && ws.readyState === WebSocket.OPEN) {
@@ -1099,7 +1105,6 @@
                 statusEl.textContent = '在线服务中';
                 statusEl.classList.add('online');
                 ws.send(JSON.stringify({ type: 'auth', role: 'user', secret: conversationSecret }));
-                ws.send(JSON.stringify({ type: 'read_receipt' }));
             };
 
             ws.onmessage = (event) => {
@@ -1115,6 +1120,9 @@
                 if (data.type === 'auth_ok') {
                     visitorId = data.email;
                     localStorage.setItem('support_conversation_id', visitorId);
+                    if (document.visibilityState === 'visible') {
+                        ws.send(JSON.stringify({ type: 'read_receipt' }));
+                    }
                     return;
                 }
                 if (data.type === 'message' && data.email === visitorId) {

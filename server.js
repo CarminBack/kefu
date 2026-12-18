@@ -1001,6 +1001,12 @@ async function historyHandler(req, res, options = {}) {
         if (options.markUserMessagesRead) {
             await dbRun(`UPDATE messages SET is_read = 1 WHERE email = ? AND sender = 'user' AND IFNULL(is_read, 0) = 0`, [email]);
         }
+        if (options.markAdminMessagesRead) {
+            const updated = await dbRun(`UPDATE messages SET is_read = 1 WHERE email = ? AND sender = 'admin' AND IFNULL(is_read, 0) = 0`, [email]);
+            if (updated.changes > 0) {
+                broadcastToAdmins({ type: 'customer_read', email });
+            }
+        }
 
         res.json(rows.map(r => ({
             id: r.id,
@@ -1013,8 +1019,8 @@ async function historyHandler(req, res, options = {}) {
     }
 }
 
-app.get('/api/history', (req, res) => historyHandler(req, res, { requireKey: true }));
-app.get('/support/api/history', (req, res) => historyHandler(req, res, { requireKey: true }));
+app.get('/api/history', (req, res) => historyHandler(req, res, { requireKey: true, markAdminMessagesRead: true }));
+app.get('/support/api/history', (req, res) => historyHandler(req, res, { requireKey: true, markAdminMessagesRead: true }));
 
 app.get(['/api/admin/history', '/support/api/admin/history'], (req, res) => {
     if (!requireAdmin(req, res)) return;
@@ -1560,6 +1566,13 @@ wss.on('connection', (ws, req) => {
                 if (sender === 'user') {
                     // Auto-recreate deleted user with their original student_number when they message via old link.
                     const { meta, recreated } = await ensureConversationMetaForUser(targetEmail);
+                    const readUpdated = await dbRun(
+                        `UPDATE messages SET is_read = 1 WHERE email = ? AND sender = 'admin' AND IFNULL(is_read, 0) = 0`,
+                        [targetEmail]
+                    );
+                    if (readUpdated.changes > 0) {
+                        broadcastToAdmins({ type: 'customer_read', email: targetEmail });
+                    }
                     const inserted = await dbRun(
                         `INSERT INTO messages (email, sender, content, is_read, tg_alert_sent) VALUES (?, 'user', ?, 0, 0)`,
                         [targetEmail, content]
