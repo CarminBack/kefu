@@ -1750,7 +1750,7 @@
                     <span class="workspace-name">客服工作台</span>
                 </div>
                 <div class="header-actions">
-                    <button class="icon-pill-btn" id="notify-btn" onclick="enableMessageAlerts(true)">开启提醒</button>
+                    <button class="icon-pill-btn active" id="notify-btn" onclick="toggleSoundAlerts()">提示音已开</button>
                     <button class="icon-pill-btn" onclick="logout()">退出</button>
                 </div>
             </div>
@@ -1787,13 +1787,6 @@
                     </span>
                     <input id="user-search" class="search-input" placeholder="搜索学员名称、标签或消息..." oninput="onSearchInput()">
                     <button id="search-clear" class="search-clear" onclick="clearSearch()" title="清除">&times;</button>
-                </div>
-                <div class="filter-pills" id="status-filter-pills">
-                    <button class="filter-pill active" data-status="all" onclick="setStatusFilter('all')">全部</button>
-                    <button class="filter-pill" data-status="open" onclick="setStatusFilter('open')">处理中</button>
-                    <button class="filter-pill" data-status="pending" onclick="setStatusFilter('pending')">待跟进</button>
-                    <button class="filter-pill" data-status="resolved" onclick="setStatusFilter('resolved')">已解决</button>
-                    <button class="filter-pill" data-status="closed" onclick="setStatusFilter('closed')">已关闭</button>
                 </div>
                 <div class="tag-filter-row" id="tag-filter-row"></div>
             </div>
@@ -1853,19 +1846,12 @@
                         <div class="chat-header-info">
                             <div class="chat-header-title-row">
                                 <span class="chat-title" id="chat-title">学员</span>
-                                <span class="status-badge status-open" id="chat-header-status-badge">处理中</span>
                             </div>
                             <div class="chat-subtitle" id="chat-subtitle">最近活跃</div>
                         </div>
                     </div>
                     <div class="chat-header-right">
                         <button class="btn btn-secondary hide-mobile" onclick="copyActiveUserLink()">复制链接</button>
-                        <select class="status-select hide-mobile" id="chat-status" onchange="updateActiveStatus(this.value)">
-                            <option value="open">处理中</option>
-                            <option value="pending">待跟进</option>
-                            <option value="resolved">已解决</option>
-                            <option value="closed">已关闭</option>
-                        </select>
                         <button class="btn btn-secondary details-toggle-btn" onclick="openInspectorDrawer()">详情</button>
                         <button class="btn btn-danger-ghost hide-mobile" onclick="requestDeleteActive()">删除</button>
                     </div>
@@ -1918,15 +1904,6 @@
                 <button class="btn btn-secondary btn-full" onclick="copyActiveUserLink()">复制专属链接</button>
             </div>
             <div class="inspector-section">
-                <div class="inspector-section-title">会话状态</div>
-                <div class="status-grid" id="inspector-status-grid">
-                    <button class="status-option-btn" data-status="open" onclick="updateActiveStatus('open')">处理中</button>
-                    <button class="status-option-btn" data-status="pending" onclick="updateActiveStatus('pending')">待跟进</button>
-                    <button class="status-option-btn" data-status="resolved" onclick="updateActiveStatus('resolved')">已解决</button>
-                    <button class="status-option-btn" data-status="closed" onclick="updateActiveStatus('closed')">已关闭</button>
-                </div>
-            </div>
-            <div class="inspector-section">
                 <div class="inspector-section-title">标签分类</div>
                 <div class="tags-list" id="inspector-tags-list"></div>
                 <div class="tag-input-row">
@@ -1937,7 +1914,7 @@
             </div>
             <div class="inspector-section" style="border-bottom:none;">
                 <div class="inspector-section-title">危险操作</div>
-                <p class="danger-note">删除后将清除全部聊天记录、状态、标签与未读数据；原客服链接依然有效，学员再次发送消息时将自动恢复原学员编号。</p>
+                <p class="danger-note">删除后将清除全部聊天记录、标签与未读数据；原客服链接依然有效，学员再次发送消息时将自动恢复原学员编号。</p>
                 <button class="btn btn-danger btn-full" onclick="requestDeleteActive()">删除该学员及全部记录</button>
             </div>
         </aside>
@@ -1966,26 +1943,21 @@
     <div id="toast"></div>
 
     <script>
-        const STATUS_META = {
-            open: { label: '处理中', className: 'status-open' },
-            pending: { label: '待跟进', className: 'status-pending' },
-            resolved: { label: '已解决', className: 'status-resolved' },
-            closed: { label: '已关闭', className: 'status-closed' }
-        };
         const DEFAULT_PRESET_TAGS = ['VIP', '待付款', '售后', '咨询', '重点跟进'];
 
         let ws = null;
         let wsReconnectTimer = null;
         let activeUser = null;
         let activeTab = 'chat'; // 'chat' | 'contacts'
-        let statusFilter = 'all';
         let tagFilter = '';
         let usersData = [];
         let replyingTo = null;
         let lastGeneratedUrl = '';
         let pendingDeleteEmail = null;
+        let soundEnabled = localStorage.getItem('kefu_sound_enabled') !== '0';
         let alertAudioContext = null;
         let alertAudioUnlocked = false;
+        let fallbackChimes = null;
         let toastTimer = null;
         let historyLoadToken = 0;
 
@@ -2153,7 +2125,64 @@
             updateAlertButton();
         }
 
-        // --- Alerts & Notifications ---
+        // --- Alerts & Notifications (Default ON, auto-unlock on first user gesture) ---
+        function buildWavDataUrl(tones) {
+            const sampleRate = 22050;
+            const totalDuration = tones.reduce((max, t) => Math.max(max, t.start + t.dur), 0) + 0.04;
+            const numSamples = Math.floor(sampleRate * totalDuration);
+            const buffer = new ArrayBuffer(44 + numSamples * 2);
+            const view = new DataView(buffer);
+            const writeStr = (offset, str) => {
+                for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+            };
+            writeStr(0, 'RIFF');
+            view.setUint32(4, 36 + numSamples * 2, true);
+            writeStr(8, 'WAVE');
+            writeStr(12, 'fmt ');
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true);
+            view.setUint16(22, 1, true);
+            view.setUint32(24, sampleRate, true);
+            view.setUint32(28, sampleRate * 2, true);
+            view.setUint16(32, 2, true);
+            view.setUint16(34, 16, true);
+            writeStr(36, 'data');
+            view.setUint32(40, numSamples * 2, true);
+
+            for (let i = 0; i < numSamples; i++) {
+                const t = i / sampleRate;
+                let sample = 0;
+                for (const tone of tones) {
+                    if (t >= tone.start && t <= tone.start + tone.dur) {
+                        const localT = t - tone.start;
+                        const env = Math.min(1, localT / 0.012) * Math.exp(-localT * (tone.decay || 12));
+                        sample += Math.sin(2 * Math.PI * tone.freq * localT) * tone.amp * env;
+                    }
+                }
+                const clamped = Math.max(-1, Math.min(1, sample));
+                view.setInt16(44 + i * 2, clamped * 32767, true);
+            }
+            const bytes = new Uint8Array(buffer);
+            let binary = '';
+            for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+            return 'data:audio/wav;base64,' + btoa(binary);
+        }
+
+        function getFallbackChimes() {
+            if (!fallbackChimes) {
+                fallbackChimes = {
+                    incoming: buildWavDataUrl([
+                        { freq: 784, start: 0, dur: 0.16, amp: 0.42, decay: 10 },
+                        { freq: 1046.5, start: 0.11, dur: 0.22, amp: 0.42, decay: 9 }
+                    ]),
+                    outgoing: buildWavDataUrl([
+                        { freq: 660, start: 0, dur: 0.09, amp: 0.22, decay: 22 }
+                    ])
+                };
+            }
+            return fallbackChimes;
+        }
+
         async function enableMessageAlerts(requestPermission) {
             await unlockAlertAudio();
             if (requestPermission && 'Notification' in window && Notification.permission === 'default') {
@@ -2162,64 +2191,98 @@
             updateAlertButton();
         }
 
+        async function toggleSoundAlerts() {
+            soundEnabled = !soundEnabled;
+            localStorage.setItem('kefu_sound_enabled', soundEnabled ? '1' : '0');
+            if (soundEnabled) {
+                await enableMessageAlerts(true);
+                await playMessageSound('incoming');
+                showToast('消息提示音已开启');
+            } else {
+                updateAlertButton();
+                showToast('消息提示音已静音');
+            }
+        }
+
         async function unlockAlertAudio() {
             const AudioContextClass = window.AudioContext || window.webkitAudioContext;
             if (!AudioContextClass) return;
-            if (!alertAudioContext) alertAudioContext = new AudioContextClass();
-            if (alertAudioContext.state === 'suspended') {
-                try { await alertAudioContext.resume(); } catch {}
-            }
-            alertAudioUnlocked = alertAudioContext.state === 'running';
+            try {
+                if (!alertAudioContext) alertAudioContext = new AudioContextClass();
+                if (alertAudioContext.state === 'suspended') {
+                    await alertAudioContext.resume();
+                }
+                if (alertAudioContext.state === 'running' && !alertAudioUnlocked) {
+                    const silentBuf = alertAudioContext.createBuffer(1, 1, 22050);
+                    const src = alertAudioContext.createBufferSource();
+                    src.buffer = silentBuf;
+                    src.connect(alertAudioContext.destination);
+                    src.start(0);
+                    alertAudioUnlocked = true;
+                }
+            } catch {}
+            updateAlertButton();
         }
+
+        ['pointerdown', 'click', 'touchstart', 'keydown'].forEach(evt => {
+            document.addEventListener(evt, () => {
+                if (!alertAudioUnlocked || (alertAudioContext && alertAudioContext.state === 'suspended')) {
+                    unlockAlertAudio();
+                }
+            }, { capture: true, passive: true });
+        });
 
         function updateAlertButton() {
             const button = document.getElementById('notify-btn');
             if (!button) return;
-            button.classList.remove('active');
-
-            if ('Notification' in window) {
-                if (Notification.permission === 'denied') {
-                    button.textContent = '提醒禁用';
-                    return;
-                }
-                if (Notification.permission === 'granted' && alertAudioUnlocked) {
-                    button.textContent = '提醒已开';
-                    button.classList.add('active');
-                    return;
-                }
-            } else if (alertAudioUnlocked) {
-                button.textContent = '声音已开';
-                button.classList.add('active');
-                return;
-            }
-            button.textContent = '开启提醒';
+            button.classList.toggle('active', soundEnabled);
+            button.textContent = soundEnabled ? '提示音已开' : '提示音已关';
         }
 
-        function playIncomingSound() {
-            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-            if (!AudioContextClass) return;
-            if (!alertAudioContext) {
-                try { alertAudioContext = new AudioContextClass(); } catch { return; }
-            }
-            if (alertAudioContext.state === 'suspended') {
-                alertAudioContext.resume().catch(() => {});
-                return;
-            }
-            const start = alertAudioContext.currentTime;
-            const gain = alertAudioContext.createGain();
-            gain.gain.setValueAtTime(0.0001, start);
-            gain.gain.exponentialRampToValueAtTime(0.08, start + 0.02);
-            gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.24);
-            gain.connect(alertAudioContext.destination);
+        async function playMessageSound(kind = 'incoming') {
+            if (!soundEnabled) return;
 
-            [880, 1175].forEach((frequency, index) => {
-                const osc = alertAudioContext.createOscillator();
-                osc.type = 'sine';
-                osc.frequency.setValueAtTime(frequency, start + index * 0.11);
-                osc.connect(gain);
-                osc.start(start + index * 0.11);
-                osc.stop(start + index * 0.11 + 0.12);
-            });
+            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+            if (AudioContextClass) {
+                try {
+                    if (!alertAudioContext) alertAudioContext = new AudioContextClass();
+                    if (alertAudioContext.state === 'suspended') {
+                        await alertAudioContext.resume();
+                    }
+                    if (alertAudioContext.state === 'running') {
+                        alertAudioUnlocked = true;
+                        const now = alertAudioContext.currentTime;
+                        const notes = kind === 'outgoing'
+                            ? [{ freq: 660, offset: 0, dur: 0.08, amp: 0.14 }]
+                            : [
+                                { freq: 784, offset: 0, dur: 0.14, amp: 0.28 },
+                                { freq: 1046.5, offset: 0.11, dur: 0.20, amp: 0.28 }
+                            ];
+
+                        notes.forEach(({ freq, offset, dur, amp }) => {
+                            const osc = alertAudioContext.createOscillator();
+                            const gain = alertAudioContext.createGain();
+                            osc.type = 'sine';
+                            osc.frequency.setValueAtTime(freq, now + offset);
+                            gain.gain.setValueAtTime(0.0001, now + offset);
+                            gain.gain.linearRampToValueAtTime(amp, now + offset + 0.012);
+                            gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + dur);
+                            osc.connect(gain);
+                            gain.connect(alertAudioContext.destination);
+                            osc.start(now + offset);
+                            osc.stop(now + offset + dur + 0.02);
+                        });
+                        return;
+                    }
+                } catch {}
+            }
+
+            try {
+                const chimes = getFallbackChimes();
+                const audio = new Audio(kind === 'outgoing' ? chimes.outgoing : chimes.incoming);
+                audio.volume = kind === 'outgoing' ? 0.45 : 0.85;
+                await audio.play();
+            } catch {}
         }
 
         function showIncomingNotification(data) {
@@ -2245,7 +2308,7 @@
 
         function alertIncomingCustomerMessage(data) {
             if (data.sender !== 'user') return;
-            playIncomingSound();
+            playMessageSound('incoming');
             showIncomingNotification(data);
         }
 
@@ -2258,7 +2321,6 @@
                 ...raw,
                 student_number: num,
                 display_name: displayName,
-                status: STATUS_META[raw.status] ? raw.status : 'open',
                 tags: Array.isArray(raw.tags) ? raw.tags : [],
                 url,
                 unread_count: Number(raw.unread_count || 0),
@@ -2418,14 +2480,6 @@
             input.focus();
         }
 
-        function setStatusFilter(status) {
-            statusFilter = status;
-            document.querySelectorAll('#status-filter-pills .filter-pill').forEach(btn => {
-                btn.classList.toggle('active', btn.dataset.status === status);
-            });
-            renderUserList();
-        }
-
         function setTagFilter(tag) {
             tagFilter = tagFilter === tag ? '' : tag;
             renderTagFilterRow();
@@ -2471,15 +2525,12 @@
         function getFilteredSortedUsers() {
             const q = (document.getElementById('user-search')?.value || '').trim().toLowerCase();
             const filtered = usersData.filter(u => {
-                if (statusFilter !== 'all' && u.status !== statusFilter) return false;
                 if (tagFilter && !(u.tags || []).includes(tagFilter)) return false;
                 if (!q) return true;
-                const statusLabel = (STATUS_META[u.status]?.label || '').toLowerCase();
                 const latestText = u.latest_content ? messagePreview(u.latest_content, u.latest_sender).toLowerCase() : '';
                 return (
                     (u.display_name || '').toLowerCase().includes(q) ||
                     (u.email || '').toLowerCase().includes(q) ||
-                    statusLabel.includes(q) ||
                     (u.tags || []).some(t => t.toLowerCase().includes(q)) ||
                     latestText.includes(q)
                 );
@@ -2518,7 +2569,6 @@
                 div.className = `user-item ${activeUser === u.email ? 'active' : ''}`;
                 div.onclick = () => openChat(u.email);
 
-                const statusInfo = STATUS_META[u.status] || STATUS_META.open;
                 const unreadCount = Number(u.unread_count || 0);
                 const timeText = formatListTime(u.last_active);
                 const tagsHtml = (u.tags || []).slice(0, 3).map(t => `<span class="tag-chip">${escapeHtml(t)}</span>`).join('');
@@ -2534,7 +2584,6 @@
                             <div class="user-top-row">
                                 <div class="user-name-wrap">
                                     <span class="user-name">${escapeHtml(u.display_name)}</span>
-                                    <span class="status-badge ${statusInfo.className}">${statusInfo.label}</span>
                                 </div>
                                 ${u.url ? `<button class="item-quick-btn" data-copy-url="${escapeAttr(u.url)}">复制链接</button>` : ''}
                             </div>
@@ -2572,11 +2621,7 @@
                                 <span class="user-time">${escapeHtml(timeText)}</span>
                             </div>
                             <div class="user-preview ${hasMsg ? '' : 'empty'}">${escapeHtml(previewText)}</div>
-                            <div class="user-badges">
-                                <span class="status-badge ${statusInfo.className}">${statusInfo.label}</span>
-                                ${tagsHtml}${extraTagCount}
-                                ${readHtml}
-                            </div>
+                            ${(tagsHtml || readHtml) ? `<div class="user-badges">${tagsHtml}${extraTagCount}${readHtml}</div>` : ''}
                         </div>
                     `;
                 }
@@ -2666,16 +2711,11 @@
 
         function syncActiveChatHeaderAndInspector(user) {
             if (!user) return;
-            const statusInfo = STATUS_META[user.status] || STATUS_META.open;
             document.getElementById('chat-avatar').textContent = getAvatarText(user);
             document.getElementById('chat-title').textContent = user.display_name;
-            const badge = document.getElementById('chat-header-status-badge');
-            badge.textContent = statusInfo.label;
-            badge.className = `status-badge ${statusInfo.className}`;
 
             const readText = user.customer_read === true ? ' · 客户已读最新回复' : (user.customer_read === false ? ' · 客户未读最新回复' : '');
             document.getElementById('chat-subtitle').textContent = `最近活跃 ${formatFullTime(user.last_active)}${readText}`;
-            document.getElementById('chat-status').value = user.status;
 
             // Inspector details
             document.getElementById('inspector-details').innerHTML = `
@@ -2686,10 +2726,6 @@
             `;
 
             document.getElementById('inspector-link-box').textContent = user.url || '暂无专属链接';
-
-            document.querySelectorAll('#inspector-status-grid .status-option-btn').forEach(btn => {
-                btn.classList.toggle('active', btn.dataset.status === user.status);
-            });
 
             renderInspectorTags(user);
         }
@@ -2733,11 +2769,10 @@
             document.getElementById('drawer-backdrop').classList.remove('open');
         }
 
-        // --- Status & Tags Mutation ---
+        // --- Tags Mutation ---
         async function saveConversationMeta(email, updates) {
             const user = usersData.find(u => u.email === email);
             if (!user) return;
-            const nextStatus = updates.status !== undefined ? updates.status : user.status;
             const nextTags = updates.tags !== undefined ? updates.tags : user.tags;
 
             try {
@@ -2745,7 +2780,7 @@
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
                     credentials: 'include',
-                    body: JSON.stringify({ email, status: nextStatus, tags: nextTags })
+                    body: JSON.stringify({ email, tags: nextTags })
                 });
                 if (res.status === 401) {
                     logout();
@@ -2753,20 +2788,12 @@
                 }
                 if (!res.ok) throw new Error('meta update failed');
                 const data = await res.json();
-                user.status = data.status;
                 user.tags = data.tags;
                 renderAllListsAndBadges();
                 if (activeUser === email) syncActiveChatHeaderAndInspector(user);
             } catch {
                 showToast('保存失败，请重试');
             }
-        }
-
-        function updateActiveStatus(status) {
-            if (!activeUser) return;
-            saveConversationMeta(activeUser, { status }).then(() => {
-                showToast(`状态已更新为「${STATUS_META[status]?.label || status}」`);
-            });
         }
 
         function addTagFromInput() {
@@ -2804,7 +2831,7 @@
             pendingDeleteEmail = activeUser;
             document.getElementById('confirm-title').textContent = `删除 ${label}？`;
             document.getElementById('confirm-desc').textContent =
-                `将永久删除 ${label} 的全部聊天记录、状态、标签和未读数据。原客服链接依然有效，对方再次发送消息时会自动恢复为「${label}」并重新出现在聊天与通讯录中。`;
+                `将永久删除 ${label} 的全部聊天记录、标签和未读数据。原客服链接依然有效，对方再次发送消息时会自动恢复为「${label}」并重新出现在聊天与通讯录中。`;
             document.getElementById('confirm-modal').classList.add('open');
         }
 
@@ -3102,6 +3129,7 @@
                 targetEmail: activeUser,
                 content: payloadContent
             }));
+            playMessageSound('outgoing');
 
             msgInput.value = '';
             autoResizeComposer();
@@ -3154,6 +3182,7 @@
                     targetEmail: activeUser,
                     content: JSON.stringify(imageMessage)
                 }));
+                playMessageSound('outgoing');
                 clearReplyTarget();
                 jumpToBottom();
             } catch {
