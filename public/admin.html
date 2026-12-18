@@ -2583,10 +2583,10 @@
             if (document.visibilityState === 'visible' && activeUser === data.email) return;
 
             const user = usersData.find(u => u.email === data.email) || data.userMeta;
-            const label = user ? getUserFullLabel(user) : data.email;
+            const title = user ? getUserPrimaryName(user) : data.email;
             const parsed = parseMessageContent(data.content);
-            const body = parsed.type === 'image' ? '[图片]' : (parsed.text || '新消息');
-            const notification = new Notification(`收到 ${label} 的消息`, {
+            const body = parsed.type === 'image' ? '[图片]' : (parsed.text || '');
+            const notification = new Notification(title, {
                 body,
                 tag: `kefu-${data.email}`,
                 renotify: true

@@ -488,10 +488,10 @@ async function sendWebPushToTargets(role, email, payload) {
     }
 }
 
-async function notifyAdminPushForMessage(email, displayName, content) {
-    const preview = summarizeContent(content).slice(0, 120) || '收到一条新消息';
+async function notifyAdminPushForMessage(email, userName, content) {
+    const preview = summarizeContent(content).slice(0, 120) || '[新消息]';
     await sendWebPushToTargets('admin', null, {
-        title: `${displayName || email} 发来新消息`,
+        title: String(userName || email),
         body: preview,
         url: `/carmin?chat=${encodeURIComponent(email)}`,
         tag: `kefu-admin-${email}`,
@@ -502,10 +502,10 @@ async function notifyAdminPushForMessage(email, displayName, content) {
 
 async function notifyUserPushForReply(email, content) {
     const keyRow = await dbGet(`SELECT secret FROM conversation_keys WHERE conversation_id = ?`, [email]);
-    const preview = summarizeContent(content).slice(0, 120) || '客服发来一条新回复';
+    const preview = summarizeContent(content).slice(0, 120) || '[新消息]';
     const url = keyRow?.secret ? `/?key=${encodeURIComponent(keyRow.secret)}` : '/';
     await sendWebPushToTargets('user', email, {
-        title: '专属客服回复了你',
+        title: '专属客服',
         body: preview,
         url,
         tag: `kefu-user-${email}`,
@@ -1536,8 +1536,8 @@ wss.on('connection', (ws, req) => {
                     });
 
                     // Send immediate Web Push to subscribed admin devices (works in background/closed browser).
-                    const pushLabel = formatLabelWithRemark(userMeta?.display_name, userMeta?.remark, targetEmail);
-                    notifyAdminPushForMessage(targetEmail, pushLabel, content);
+                    const pushTitle = (userMeta?.remark || userMeta?.display_name || targetEmail).trim();
+                    notifyAdminPushForMessage(targetEmail, pushTitle, content);
 
                     // Notify Telegram only if unseen for 3 full minutes.
                     scheduleDelayedTelegramAlert(inserted.lastID, baseUrl);

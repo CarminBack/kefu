@@ -1045,7 +1045,7 @@
             if (document.visibilityState === 'visible') return;
             const parsed = parseMessageContent(content);
             const body = parsed.type === 'image' ? '[图片]' : (parsed.text || '新消息');
-            const notification = new Notification('收到客服回复', {
+            const notification = new Notification('专属客服', {
                 body,
                 tag: 'kefu-customer-reply',
                 renotify: true
