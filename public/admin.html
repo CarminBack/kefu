@@ -1941,6 +1941,8 @@
     </div>
 
     <div id="toast"></div>
+    <audio id="sound-incoming" src="/sounds/incoming.wav" preload="auto" playsinline></audio>
+    <audio id="sound-outgoing" src="/sounds/outgoing.wav" preload="auto" playsinline></audio>
 
     <script>
         const DEFAULT_PRESET_TAGS = ['VIP', '待付款', '售后', '咨询', '重点跟进'];
@@ -2125,109 +2127,96 @@
             updateAlertButton();
         }
 
-        // --- Alerts & Notifications (Default ON, auto-unlock on first user gesture) ---
-        function buildWavDataUrl(tones) {
-            const sampleRate = 22050;
-            const totalDuration = tones.reduce((max, t) => Math.max(max, t.start + t.dur), 0) + 0.04;
-            const numSamples = Math.floor(sampleRate * totalDuration);
-            const buffer = new ArrayBuffer(44 + numSamples * 2);
-            const view = new DataView(buffer);
-            const writeStr = (offset, str) => {
-                for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
-            };
-            writeStr(0, 'RIFF');
-            view.setUint32(4, 36 + numSamples * 2, true);
-            writeStr(8, 'WAVE');
-            writeStr(12, 'fmt ');
-            view.setUint32(16, 16, true);
-            view.setUint16(20, 1, true);
-            view.setUint16(22, 1, true);
-            view.setUint32(24, sampleRate, true);
-            view.setUint32(28, sampleRate * 2, true);
-            view.setUint16(32, 2, true);
-            view.setUint16(34, 16, true);
-            writeStr(36, 'data');
-            view.setUint32(40, numSamples * 2, true);
+        // --- Alerts & Notifications (Mobile Chrome & iOS WKWebView reliable playback) ---
+        const incomingAudioEl = document.getElementById('sound-incoming');
+        const outgoingAudioEl = document.getElementById('sound-outgoing');
 
-            for (let i = 0; i < numSamples; i++) {
-                const t = i / sampleRate;
-                let sample = 0;
-                for (const tone of tones) {
-                    if (t >= tone.start && t <= tone.start + tone.dur) {
-                        const localT = t - tone.start;
-                        const env = Math.min(1, localT / 0.012) * Math.exp(-localT * (tone.decay || 12));
-                        sample += Math.sin(2 * Math.PI * tone.freq * localT) * tone.amp * env;
-                    }
+        function configurePlaybackAudioSession() {
+            try {
+                if (navigator.audioSession && 'type' in navigator.audioSession) {
+                    navigator.audioSession.type = 'playback';
                 }
-                const clamped = Math.max(-1, Math.min(1, sample));
-                view.setInt16(44 + i * 2, clamped * 32767, true);
-            }
-            const bytes = new Uint8Array(buffer);
-            let binary = '';
-            for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-            return 'data:audio/wav;base64,' + btoa(binary);
+            } catch {}
         }
 
-        function getFallbackChimes() {
-            if (!fallbackChimes) {
-                fallbackChimes = {
-                    incoming: buildWavDataUrl([
-                        { freq: 784, start: 0, dur: 0.16, amp: 0.42, decay: 10 },
-                        { freq: 1046.5, start: 0.11, dur: 0.22, amp: 0.42, decay: 9 }
-                    ]),
-                    outgoing: buildWavDataUrl([
-                        { freq: 660, start: 0, dur: 0.09, amp: 0.22, decay: 22 }
-                    ])
-                };
+        function primeAudioElement(el) {
+            if (!el || el._primed || el._playingReal) return;
+            try {
+                el.muted = true;
+                el.volume = 0;
+                const p = el.play();
+                if (p && typeof p.then === 'function') {
+                    p.then(() => {
+                        el._primed = true;
+                        if (!el._playingReal) {
+                            el.pause();
+                            el.currentTime = 0;
+                            el.muted = false;
+                            el.volume = 1;
+                        }
+                    }).catch(() => {
+                        el.muted = false;
+                        el.volume = 1;
+                    });
+                }
+            } catch {
+                el.muted = false;
+                el.volume = 1;
             }
-            return fallbackChimes;
+        }
+
+        function unlockAlertAudioSync() {
+            configurePlaybackAudioSession();
+            primeAudioElement(incomingAudioEl);
+            primeAudioElement(outgoingAudioEl);
+
+            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+            if (AudioContextClass) {
+                try {
+                    if (!alertAudioContext) alertAudioContext = new AudioContextClass();
+                    if (alertAudioContext.state === 'suspended') {
+                        alertAudioContext.resume().catch(() => {});
+                    }
+                    if (alertAudioContext.state === 'running' && !alertAudioUnlocked) {
+                        const silentBuf = alertAudioContext.createBuffer(1, 1, 44100);
+                        const src = alertAudioContext.createBufferSource();
+                        src.buffer = silentBuf;
+                        src.connect(alertAudioContext.destination);
+                        src.start(0);
+                        alertAudioUnlocked = true;
+                    }
+                } catch {}
+            }
         }
 
         async function enableMessageAlerts(requestPermission) {
-            await unlockAlertAudio();
+            unlockAlertAudioSync();
             if (requestPermission && 'Notification' in window && Notification.permission === 'default') {
                 try { await Notification.requestPermission(); } catch {}
             }
             updateAlertButton();
         }
 
-        async function toggleSoundAlerts() {
+        function toggleSoundAlerts() {
             soundEnabled = !soundEnabled;
             localStorage.setItem('kefu_sound_enabled', soundEnabled ? '1' : '0');
+            updateAlertButton();
             if (soundEnabled) {
-                await enableMessageAlerts(true);
-                await playMessageSound('incoming');
+                unlockAlertAudioSync();
+                playMessageSound('incoming');
+                if ('Notification' in window && Notification.permission === 'default') {
+                    try { Notification.requestPermission().catch(() => {}); } catch {}
+                }
                 showToast('消息提示音已开启');
             } else {
-                updateAlertButton();
                 showToast('消息提示音已静音');
             }
         }
 
-        async function unlockAlertAudio() {
-            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-            if (!AudioContextClass) return;
-            try {
-                if (!alertAudioContext) alertAudioContext = new AudioContextClass();
-                if (alertAudioContext.state === 'suspended') {
-                    await alertAudioContext.resume();
-                }
-                if (alertAudioContext.state === 'running' && !alertAudioUnlocked) {
-                    const silentBuf = alertAudioContext.createBuffer(1, 1, 22050);
-                    const src = alertAudioContext.createBufferSource();
-                    src.buffer = silentBuf;
-                    src.connect(alertAudioContext.destination);
-                    src.start(0);
-                    alertAudioUnlocked = true;
-                }
-            } catch {}
-            updateAlertButton();
-        }
-
-        ['pointerdown', 'click', 'touchstart', 'keydown'].forEach(evt => {
+        ['touchend', 'pointerup', 'click', 'keydown'].forEach(evt => {
             document.addEventListener(evt, () => {
-                if (!alertAudioUnlocked || (alertAudioContext && alertAudioContext.state === 'suspended')) {
-                    unlockAlertAudio();
+                if (!incomingAudioEl?._primed || !outgoingAudioEl?._primed || !alertAudioUnlocked || (alertAudioContext && alertAudioContext.state === 'suspended')) {
+                    unlockAlertAudioSync();
                 }
             }, { capture: true, passive: true });
         });
@@ -2239,50 +2228,78 @@
             button.textContent = soundEnabled ? '提示音已开' : '提示音已关';
         }
 
-        async function playMessageSound(kind = 'incoming') {
-            if (!soundEnabled) return;
-
+        function playWebAudioFallback(kind) {
             const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-            if (AudioContextClass) {
-                try {
-                    if (!alertAudioContext) alertAudioContext = new AudioContextClass();
-                    if (alertAudioContext.state === 'suspended') {
-                        await alertAudioContext.resume();
-                    }
-                    if (alertAudioContext.state === 'running') {
-                        alertAudioUnlocked = true;
-                        const now = alertAudioContext.currentTime;
-                        const notes = kind === 'outgoing'
-                            ? [{ freq: 660, offset: 0, dur: 0.08, amp: 0.14 }]
-                            : [
-                                { freq: 784, offset: 0, dur: 0.14, amp: 0.28 },
-                                { freq: 1046.5, offset: 0.11, dur: 0.20, amp: 0.28 }
-                            ];
+            if (!AudioContextClass) return;
+            try {
+                if (!alertAudioContext) alertAudioContext = new AudioContextClass();
+                const startNotes = () => {
+                    const now = alertAudioContext.currentTime;
+                    const notes = kind === 'outgoing'
+                        ? [{ freq: 784, offset: 0, dur: 0.09, amp: 0.22 }]
+                        : [
+                            { freq: 880, offset: 0, dur: 0.15, amp: 0.36 },
+                            { freq: 1318.5, offset: 0.11, dur: 0.22, amp: 0.36 }
+                        ];
+                    notes.forEach(({ freq, offset, dur, amp }) => {
+                        const osc = alertAudioContext.createOscillator();
+                        const gain = alertAudioContext.createGain();
+                        osc.type = 'sine';
+                        osc.frequency.setValueAtTime(freq, now + offset);
+                        gain.gain.setValueAtTime(0.0001, now + offset);
+                        gain.gain.linearRampToValueAtTime(amp, now + offset + 0.01);
+                        gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + dur);
+                        osc.connect(gain);
+                        gain.connect(alertAudioContext.destination);
+                        osc.start(now + offset);
+                        osc.stop(now + offset + dur + 0.02);
+                    });
+                };
+                if (alertAudioContext.state === 'suspended') {
+                    alertAudioContext.resume().then(startNotes).catch(() => {});
+                } else {
+                    startNotes();
+                }
+            } catch {}
+        }
 
-                        notes.forEach(({ freq, offset, dur, amp }) => {
-                            const osc = alertAudioContext.createOscillator();
-                            const gain = alertAudioContext.createGain();
-                            osc.type = 'sine';
-                            osc.frequency.setValueAtTime(freq, now + offset);
-                            gain.gain.setValueAtTime(0.0001, now + offset);
-                            gain.gain.linearRampToValueAtTime(amp, now + offset + 0.012);
-                            gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + dur);
-                            osc.connect(gain);
-                            gain.connect(alertAudioContext.destination);
-                            osc.start(now + offset);
-                            osc.stop(now + offset + dur + 0.02);
-                        });
-                        return;
-                    }
-                } catch {}
+        function playMessageSound(kind = 'incoming') {
+            if (!soundEnabled) return;
+            configurePlaybackAudioSession();
+
+            if (kind === 'incoming' && typeof navigator.vibrate === 'function') {
+                try { navigator.vibrate(45); } catch {}
             }
 
-            try {
-                const chimes = getFallbackChimes();
-                const audio = new Audio(kind === 'outgoing' ? chimes.outgoing : chimes.incoming);
-                audio.volume = kind === 'outgoing' ? 0.45 : 0.85;
-                await audio.play();
-            } catch {}
+            const el = kind === 'outgoing' ? outgoingAudioEl : incomingAudioEl;
+            if (el) {
+                try {
+                    el._playingReal = true;
+                    el._primed = true;
+                    el.muted = false;
+                    el.volume = kind === 'outgoing' ? 0.65 : 1.0;
+                    el.pause();
+                    el.currentTime = 0;
+                    const playPromise = el.play();
+                    if (playPromise && typeof playPromise.then === 'function') {
+                        playPromise.then(() => {
+                            setTimeout(() => { el._playingReal = false; }, 450);
+                        }).catch(() => {
+                            el._playingReal = false;
+                            playWebAudioFallback(kind);
+                        });
+                    } else {
+                        setTimeout(() => { el._playingReal = false; }, 450);
+                    }
+                    // Also bless the sibling audio element when invoked inside a user gesture.
+                    primeAudioElement(kind === 'outgoing' ? incomingAudioEl : outgoingAudioEl);
+                    return;
+                } catch {
+                    el._playingReal = false;
+                }
+            }
+
+            playWebAudioFallback(kind);
         }
 
         function showIncomingNotification(data) {

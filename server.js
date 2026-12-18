@@ -411,15 +411,81 @@ function broadcastToAdmins(payload) {
 }
 
 // --- Express Middleware & Routes ---
+function createPcmWavBuffer(tones, sampleRate = 44100) {
+    const totalDuration = tones.reduce((max, t) => Math.max(max, t.start + t.dur), 0) + 0.05;
+    const numSamples = Math.floor(sampleRate * totalDuration);
+    const buf = Buffer.alloc(44 + numSamples * 2);
+    buf.write('RIFF', 0);
+    buf.writeUInt32LE(36 + numSamples * 2, 4);
+    buf.write('WAVE', 8);
+    buf.write('fmt ', 12);
+    buf.writeUInt32LE(16, 16);
+    buf.writeUInt16LE(1, 20);
+    buf.writeUInt16LE(1, 22);
+    buf.writeUInt32LE(sampleRate, 24);
+    buf.writeUInt32LE(sampleRate * 2, 28);
+    buf.writeUInt16LE(2, 32);
+    buf.writeUInt16LE(16, 34);
+    buf.write('data', 36);
+    buf.writeUInt32LE(numSamples * 2, 40);
+
+    for (let i = 0; i < numSamples; i++) {
+        const t = i / sampleRate;
+        let sample = 0;
+        for (const tone of tones) {
+            if (t >= tone.start && t <= tone.start + tone.dur) {
+                const localT = t - tone.start;
+                const attack = Math.min(1, localT / 0.008);
+                const env = attack * Math.exp(-localT * (tone.decay || 11));
+                const harmonic = tone.overtone ? Math.sin(2 * Math.PI * tone.freq * 2 * localT) * tone.overtone : 0;
+                sample += (Math.sin(2 * Math.PI * tone.freq * localT) + harmonic) * tone.amp * env;
+            }
+        }
+        const clamped = Math.max(-1, Math.min(1, sample));
+        buf.writeInt16LE(Math.round(clamped * 32767), 44 + i * 2);
+    }
+    return buf;
+}
+
+const SOUND_BUFFERS = {
+    incoming: createPcmWavBuffer([
+        { freq: 880, start: 0, dur: 0.16, amp: 0.52, decay: 10, overtone: 0.25 },
+        { freq: 1318.5, start: 0.11, dur: 0.25, amp: 0.55, decay: 8.5, overtone: 0.22 }
+    ]),
+    outgoing: createPcmWavBuffer([
+        { freq: 784, start: 0, dur: 0.095, amp: 0.34, decay: 20, overtone: 0.18 }
+    ])
+};
+
+app.get('/sounds/:name.wav', (req, res) => {
+    const buf = SOUND_BUFFERS[req.params.name];
+    if (!buf) return res.status(404).end();
+    res.setHeader('Content-Type', 'audio/wav');
+    res.setHeader('Content-Length', buf.length);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.end(buf);
+});
+
 app.get('/favicon.ico', (req, res) => {
     res.type('image/svg+xml');
     res.sendFile(path.join(__dirname, 'public', 'favicon.svg'));
 });
 
-app.use(express.static(path.join(__dirname, 'public')));
+function sendHtmlNoCache(res, fileName) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.sendFile(path.join(__dirname, 'public', fileName));
+}
+
+app.get('/', (req, res) => sendHtmlNoCache(res, 'index.html'));
+app.get('/index.html', (req, res) => sendHtmlNoCache(res, 'index.html'));
+app.get('/admin.html', (req, res) => sendHtmlNoCache(res, 'admin.html'));
 // Stable, non-obvious admin URL; keep the legacy page working for old bookmarks.
-app.get('/carmin', (req, res) => res.sendFile(path.join(__dirname, 'public', 'admin.html')));
-app.get('/carmin/', (req, res) => res.sendFile(path.join(__dirname, 'public', 'admin.html')));
+app.get('/carmin', (req, res) => sendHtmlNoCache(res, 'admin.html'));
+app.get('/carmin/', (req, res) => sendHtmlNoCache(res, 'admin.html'));
+app.use(express.static(path.join(__dirname, 'public')));
 app.get('/health', (req, res) => res.json({ ok: true }));
 
 app.use('/uploads', express.static(UPLOAD_DIR));
