@@ -59,6 +59,7 @@ const db = new sqlite3.Database(dbPath, (err) => {
             tg_message_id TEXT,
             is_read INTEGER DEFAULT 0
         )`);
+        db.run(`CREATE TABLE IF NOT EXISTS conversation_meta (email TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'open', tags TEXT NOT NULL DEFAULT '[]', updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`);
         db.run(`CREATE TABLE IF NOT EXISTS conversation_keys (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             secret TEXT NOT NULL UNIQUE,
@@ -278,7 +279,7 @@ function usersHandler(req, res) {
                 ORDER BY admin_msg.timestamp DESC, admin_msg.id DESC
                 LIMIT 1
             ) AS customer_read
-        FROM messages m
+        FROM messages m LEFT JOIN conversation_meta cm ON cm.email = m.email
         GROUP BY m.email
         ORDER BY last_active DESC
     `, [], (err, rows) => {
@@ -319,6 +320,14 @@ app.post(['/api/admin/conversation/read', '/support/api/admin/conversation/read'
         if (err) return res.status(500).json({ error: err.message });
         res.json({ ok: true, updated: this.changes || 0 });
     });
+});
+
+app.put(['/api/admin/conversation/meta', '/support/api/admin/conversation/meta'], (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const email = String(req.body.email || ''); if (!email) return res.status(400).json({error:'Email required'});
+    const status = ['open','pending','resolved','closed'].includes(req.body.status) ? req.body.status : 'open';
+    const tags = JSON.stringify(Array.isArray(req.body.tags) ? req.body.tags.slice(0,20).map(String) : []);
+    db.run(`INSERT INTO conversation_meta(email,status,tags) VALUES(?,?,?) ON CONFLICT(email) DO UPDATE SET status=excluded.status,tags=excluded.tags,updated_at=CURRENT_TIMESTAMP`, [email,status,tags], err => err ? res.status(500).json({error:err.message}) : res.json({ok:true,status,tags:JSON.parse(tags)}));
 });
 
 app.delete(['/api/admin/conversation', '/support/api/admin/conversation'], (req, res) => {
@@ -519,15 +528,14 @@ wss.on('connection', (ws, req) => {
                     if (err) return console.error(err);
 
                     const localMessageId = this.lastID;
-                    const sendToTelegram = parsedContent.type === 'image'
-                        ? bot.sendPhoto(ADMIN_CHAT_ID, publicUrl(req, parsedContent.url), { caption: `✉️ User: ${targetEmail}` })
-                        : bot.sendMessage(ADMIN_CHAT_ID, `✉️ **User: ${targetEmail}**\n\n${content}`, { parse_mode: 'Markdown' });
-
-                    sendToTelegram
-                        .then((sentMsg) => {
-                            db.run(`UPDATE messages SET tg_message_id = ? WHERE id = ?`, [sentMsg.message_id.toString(), localMessageId]);
-                        })
-                        .catch(err => console.error("Error sending to TG:", err));
+                    // Delay notification until the conversation remains unseen for 3 minutes.
+                    setTimeout(() => db.get(`SELECT is_read FROM messages WHERE id=?`, [localMessageId], (e, row) => {
+                        if (e || !row || row.is_read) return;
+                        const sendToTelegram = parsedContent.type === 'image'
+                            ? bot.sendPhoto(ADMIN_CHAT_ID, publicUrl(req, parsedContent.url), { caption: `✉️ User: ${targetEmail}` })
+                            : bot.sendMessage(ADMIN_CHAT_ID, `✉️ User: ${targetEmail}\n\n${content}`);
+                        sendToTelegram.then(sentMsg => db.run(`UPDATE messages SET tg_message_id=? WHERE id=?`, [String(sentMsg.message_id), localMessageId])).catch(err => console.error('Error sending delayed TG:', err));
+                    }), 180000);
                 });
             } else {
                 // If it came from the web admin (legacy)
