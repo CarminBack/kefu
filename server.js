@@ -77,6 +77,9 @@ const activeConnections = new Set();
 const admins = new Set(); // Browser admins if any
 
 app.use(express.static(path.join(__dirname, 'public')));
+// Stable, non-obvious admin URL; keep the legacy page working for old bookmarks.
+app.get('/carmin', (req, res) => res.sendFile(path.join(__dirname, 'public', 'admin.html')));
+app.get('/carmin/', (req, res) => res.sendFile(path.join(__dirname, 'public', 'admin.html')));
 app.use('/uploads', express.static(UPLOAD_DIR));
 app.use('/support/uploads', express.static(UPLOAD_DIR));
 app.use(express.json());

@@ -57,6 +57,10 @@
             position: absolute; right: 14px; top: calc(10px + env(safe-area-inset-top));
             border: none; background: transparent; color: #2481cc; font-size: 14px; cursor: pointer;
         }
+        .notify-btn {
+            position: absolute; left: 14px; top: calc(10px + env(safe-area-inset-top));
+            border: none; background: transparent; color: #2481cc; font-size: 14px; cursor: pointer;
+        }
         .key-panel {
             display: flex; gap: 10px; align-items: center; padding: 12px 14px; border-bottom: 1px solid #eef0f3;
             background: #fff; flex-wrap: wrap;
@@ -171,7 +175,11 @@
 
     <!-- 客户列表界面 -->
     <div id="list-screen">
-        <div id="list-header">所有客户会话 <button class="logout-btn" onclick="logout()">退出</button></div>
+        <div id="list-header">
+            <button class="notify-btn" id="notify-btn" onclick="enableMessageAlerts(true)">开启提醒</button>
+            所有客户会话
+            <button class="logout-btn" onclick="logout()">退出</button>
+        </div>
         <div class="key-panel">
             <button onclick="generateConversationKey()">生成对话秘钥</button>
             <div class="generated-key" id="generated-key">生成后会显示秘钥和链接</div>
@@ -205,6 +213,8 @@
         let ws;
         let activeUser = null;
         let usersData = [];
+        let alertAudioContext = null;
+        let alertAudioUnlocked = false;
         
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const wsUrl = `${protocol}//${window.location.host}/support-ws/`;
@@ -248,6 +258,8 @@
             setTimeout(syncViewportHeight, 100);
         });
 
+        document.addEventListener('visibilitychange', updateAlertButton);
+
         // 检查本地登录态
         window.onload = async () => {
             syncViewportHeight();
@@ -279,6 +291,7 @@
                     alert('用户名或密码错误，请重试');
                     return;
                 }
+                await enableMessageAlerts(true);
                 showListScreen();
             } catch (e) {
                 alert('登录失败，请稍后重试');
@@ -305,6 +318,116 @@
             
             loadUsers();
             initWebSocket();
+            updateAlertButton();
+        }
+
+        async function enableMessageAlerts(requestPermission) {
+            await unlockAlertAudio();
+
+            if (requestPermission && 'Notification' in window && Notification.permission === 'default') {
+                try {
+                    await Notification.requestPermission();
+                } catch (e) {}
+            }
+
+            updateAlertButton();
+        }
+
+        async function unlockAlertAudio() {
+            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+            if (!AudioContextClass) return;
+
+            if (!alertAudioContext) {
+                alertAudioContext = new AudioContextClass();
+            }
+
+            if (alertAudioContext.state === 'suspended') {
+                try {
+                    await alertAudioContext.resume();
+                } catch (e) {}
+            }
+
+            alertAudioUnlocked = alertAudioContext.state === 'running';
+        }
+
+        function updateAlertButton() {
+            const button = document.getElementById('notify-btn');
+            if (!button) return;
+
+            if ('Notification' in window) {
+                if (Notification.permission === 'denied') {
+                    button.textContent = '提醒禁用';
+                    return;
+                }
+                if (Notification.permission === 'granted' && alertAudioUnlocked) {
+                    button.textContent = '提醒已开';
+                    return;
+                }
+            } else if (alertAudioUnlocked) {
+                button.textContent = '声音已开';
+                return;
+            }
+
+            button.textContent = '开启提醒';
+        }
+
+        function playIncomingSound() {
+            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+            if (!AudioContextClass) return;
+
+            if (!alertAudioContext) {
+                try {
+                    alertAudioContext = new AudioContextClass();
+                } catch (e) {
+                    return;
+                }
+            }
+
+            if (alertAudioContext.state === 'suspended') {
+                alertAudioContext.resume().catch(() => {});
+                return;
+            }
+
+            const start = alertAudioContext.currentTime;
+            const gain = alertAudioContext.createGain();
+            gain.gain.setValueAtTime(0.0001, start);
+            gain.gain.exponentialRampToValueAtTime(0.08, start + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.24);
+            gain.connect(alertAudioContext.destination);
+
+            [880, 1175].forEach((frequency, index) => {
+                const oscillator = alertAudioContext.createOscillator();
+                oscillator.type = 'sine';
+                oscillator.frequency.setValueAtTime(frequency, start + index * 0.11);
+                oscillator.connect(gain);
+                oscillator.start(start + index * 0.11);
+                oscillator.stop(start + index * 0.11 + 0.12);
+            });
+        }
+
+        function showIncomingNotification(data) {
+            if (!('Notification' in window) || Notification.permission !== 'granted') return;
+            if (document.visibilityState === 'visible' && activeUser === data.email) return;
+
+            const parsed = parseMessageContent(data.content);
+            const body = parsed.type === 'image' ? '[图片]' : (parsed.text || '新消息');
+            const notification = new Notification('收到新的客户消息', {
+                body: `${data.email}: ${body}`,
+                tag: `kefu-${data.email}`,
+                renotify: true
+            });
+
+            notification.onclick = () => {
+                window.focus();
+                openChat(data.email);
+                notification.close();
+            };
+        }
+
+        function alertIncomingCustomerMessage(data) {
+            if (data.sender !== 'user') return;
+            playIncomingSound();
+            showIncomingNotification(data);
         }
 
         function backToList() {
@@ -331,6 +454,9 @@
                 const text = `秘钥：${data.secret}  链接：${data.url}`;
                 const copied = await copyToClipboard(data.url);
                 output.textContent = copied ? `${text}（链接已复制）` : `${text}（请手动复制）`;
+                // A newly generated key is a real conversation immediately.
+                await loadUsers();
+                if (data.conversation_id) openChat(data.conversation_id);
             } catch (e) {
                 output.textContent = '生成失败，请稍后重试';
             }
@@ -506,6 +632,8 @@
                     return;
                 }
                 if (data.type === 'message') {
+                    alertIncomingCustomerMessage(data);
+
                     // 更新列表数据
                     let exist = usersData.find(u => u.email === data.email);
                     if (exist) {
@@ -680,6 +808,17 @@
                 fileInput.value = '';
             }
         }
+
+        // Paste screenshots/images directly into the composer.
+        document.addEventListener('paste', (event) => {
+            if (!activeUser) return;
+            const items = Array.from(event.clipboardData?.items || []);
+            const image = items.find(item => item.kind === 'file' && item.type.startsWith('image/'));
+            if (!image) return;
+            event.preventDefault();
+            const file = image.getAsFile();
+            if (file) sendImage(file);
+        });
 
         function handleEnter(e) {
             if (e.key === 'Enter') {
