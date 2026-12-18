@@ -158,6 +158,7 @@
         .msg-bubble.image-bubble { padding: 6px; background: transparent; box-shadow: none; }
         .msg-image { display: block; max-width: min(260px, 70vw); max-height: 320px; border-radius: 12px; object-fit: cover; background: #fff; }
         
+        .image-modal { display:none; position:fixed; inset:0; z-index:100; background:rgba(0,0,0,.8); align-items:center; justify-content:center; } .image-modal.open { display:flex; } .image-modal img { max-width:92vw; max-height:92vh; object-fit:contain; } .msg-time { font-size:11px; color:#8a8a8a; margin-top:3px; }
         .empty-tips { text-align: center; color: #999; margin-top: 50px; font-size: 14px; }
     </style>
 </head>
@@ -209,6 +210,7 @@
         </div>
     </div>
 
+    <div class="image-modal" id="image-modal" onclick="closeImageModal(event)"><img id="image-modal-img" alt="图片预览"></div>
     <script>
         let ws;
         let activeUser = null;
@@ -603,7 +605,7 @@
                 }
                 const history = await res.json();
                 history.forEach(msg => {
-                    renderMessage(msg.content, msg.sender, false);
+                    renderMessage(msg.content, msg.sender, false, msg.timestamp);
                 });
                 const current = usersData.find(u => u.email === email);
                 if (current) current.unread_count = 0;
@@ -665,7 +667,7 @@
                     
                     // 如果正在跟此人聊天，渲染消息
                     if (activeUser === data.email) {
-                        renderMessage(data.content, data.sender, true);
+                        renderMessage(data.content, data.sender, true, data.timestamp);
                         if (data.sender === 'user') {
                             const current = usersData.find(u => u.email === data.email);
                             if (current) current.unread_count = 0;
@@ -709,8 +711,8 @@
                 bubble.classList.add('image-bubble');
                 const link = document.createElement('a');
                 link.href = parsed.url;
-                link.target = '_blank';
-                link.rel = 'noopener';
+                link.href = 'javascript:void(0)';
+                link.onclick = () => openImageModal(parsed.url);
                 const img = document.createElement('img');
                 img.className = 'msg-image';
                 img.src = parsed.url;
@@ -727,6 +729,10 @@
             
             if (autoScroll) scrollToBottom();
         }
+
+        function openImageModal(url) { document.getElementById('image-modal-img').src = url; document.getElementById('image-modal').classList.add('open'); }
+        function closeImageModal(event) { if (!event || event.target.id === 'image-modal') document.getElementById('image-modal').classList.remove('open'); }
+        function formatMessageTime(value) { const d = new Date(value); return isNaN(d) ? '' : d.toLocaleString([], {year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'}); }
 
         function scrollToBottom(delay = 50) {
             const container = document.getElementById('messages-container');
