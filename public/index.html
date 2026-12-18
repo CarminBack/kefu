@@ -71,9 +71,13 @@
             width: 42px; height: 42px; background: #fff; border-radius: 50%; display: flex; 
             align-items: center; justify-content: center; font-size: 20px; margin-right: 12px; color: #2481cc; font-weight: bold;
         }
-        .header-info { display: flex; flex-direction: column; }
+        .header-info { display: flex; flex-direction: column; flex: 1; min-width: 0; }
         .header-title { font-size: 17px; font-weight: 600; }
         .header-status { font-size: 13px; color: #d1e6f7; margin-top: 2px; }
+        .notify-btn {
+            border: 1px solid rgba(255,255,255,0.45); background: rgba(255,255,255,0.12); color: #fff;
+            border-radius: 8px; padding: 7px 9px; font-size: 13px; cursor: pointer; flex-shrink: 0;
+        }
 
         /* 聊天记录区域 (Telegram背景色) */
         #messages-container { 
@@ -152,6 +156,7 @@
                 <div class="header-title">专属客服中心</div>
                 <div class="header-status" id="header-status">连接中...</div>
             </div>
+            <button class="notify-btn" id="notify-btn" onclick="enableMessageAlerts(true)">开启提醒</button>
         </div>
 
         <div id="messages-container"></div>
@@ -182,6 +187,8 @@
         let visitorId = localStorage.getItem("support_conversation_id") || "";
         let conversationSecret = localStorage.getItem("support_conversation_secret") || "";
         let isReconnecting = false;
+        let alertAudioContext = null;
+        let alertAudioUnlocked = false;
         
         const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
         const wsUrl = `${protocol}//${window.location.host}`;
@@ -227,6 +234,8 @@
         msgInput.addEventListener("blur", () => {
             setTimeout(syncViewportHeight, 100);
         });
+
+        document.addEventListener("visibilitychange", updateAlertButton);
 
         window.onload = async () => {
             syncViewportHeight();
@@ -276,7 +285,119 @@
             localStorage.removeItem("support_email");
             localStorage.removeItem("support_visitor_id");
             syncViewportHeight();
+            // Ask for notification permission as soon as the customer opens the chat.
+            // Audio will unlock immediately where the browser permits it, otherwise
+            // the first tap on the reminder button unlocks it.
+            enableMessageAlerts(true);
             initChat();
+            updateAlertButton();
+        }
+
+        async function enableMessageAlerts(requestPermission) {
+            await unlockAlertAudio();
+
+            if (requestPermission && "Notification" in window && Notification.permission === "default") {
+                try {
+                    await Notification.requestPermission();
+                } catch (e) {}
+            }
+
+            updateAlertButton();
+        }
+
+        async function unlockAlertAudio() {
+            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+            if (!AudioContextClass) return;
+
+            if (!alertAudioContext) {
+                alertAudioContext = new AudioContextClass();
+            }
+
+            if (alertAudioContext.state === "suspended") {
+                try {
+                    await alertAudioContext.resume();
+                } catch (e) {}
+            }
+
+            alertAudioUnlocked = alertAudioContext.state === "running";
+        }
+
+        function updateAlertButton() {
+            const button = document.getElementById("notify-btn");
+            if (!button) return;
+
+            if ("Notification" in window) {
+                if (Notification.permission === "denied") {
+                    button.textContent = "提醒禁用";
+                    return;
+                }
+                if (Notification.permission === "granted" && alertAudioUnlocked) {
+                    button.textContent = "提醒已开";
+                    return;
+                }
+            } else if (alertAudioUnlocked) {
+                button.textContent = "声音已开";
+                return;
+            }
+
+            button.textContent = "开启提醒";
+        }
+
+        function playIncomingSound() {
+            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+            if (!AudioContextClass) return;
+
+            if (!alertAudioContext) {
+                try {
+                    alertAudioContext = new AudioContextClass();
+                } catch (e) {
+                    return;
+                }
+            }
+
+            if (alertAudioContext.state === "suspended") {
+                alertAudioContext.resume().catch(() => {});
+                return;
+            }
+
+            const start = alertAudioContext.currentTime;
+            const gain = alertAudioContext.createGain();
+            gain.gain.setValueAtTime(0.0001, start);
+            gain.gain.exponentialRampToValueAtTime(0.08, start + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.24);
+            gain.connect(alertAudioContext.destination);
+
+            [880, 1175].forEach((frequency, index) => {
+                const oscillator = alertAudioContext.createOscillator();
+                oscillator.type = "sine";
+                oscillator.frequency.setValueAtTime(frequency, start + index * 0.11);
+                oscillator.connect(gain);
+                oscillator.start(start + index * 0.11);
+                oscillator.stop(start + index * 0.11 + 0.12);
+            });
+        }
+
+        function showIncomingNotification(content) {
+            if (!("Notification" in window) || Notification.permission !== "granted") return;
+            if (document.visibilityState === "visible") return;
+
+            const parsed = parseMessageContent(content);
+            const body = parsed.type === "image" ? "[图片]" : (parsed.text || "新消息");
+            const notification = new Notification("收到客服回复", {
+                body,
+                tag: "kefu-customer-reply",
+                renotify: true
+            });
+
+            notification.onclick = () => {
+                window.focus();
+                notification.close();
+            };
+        }
+
+        function alertIncomingAdminMessage(content) {
+            playIncomingSound();
+            showIncomingNotification(content);
         }
 
         async function initChat() {
@@ -336,6 +457,9 @@
                     return;
                 }
                 if (data.type === "message" && data.email === visitorId) {
+                    if (data.sender === "admin") {
+                        alertIncomingAdminMessage(data.content);
+                    }
                     renderMessage(data.content, data.sender, true);
                     if (document.visibilityState === "visible") {
                         ws.send(JSON.stringify({ type: "read_receipt" }));
