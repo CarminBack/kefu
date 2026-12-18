@@ -26,6 +26,8 @@ const TG_MOCK_LOG = process.env.TG_MOCK_LOG || '';
 const PUSH_MOCK_LOG = process.env.PUSH_MOCK_LOG || '';
 const VAPID_SUBJECT = process.env.VAPID_SUBJECT || 'mailto:support@kefu.mewinyou.shop';
 const TG_ALERT_DELAY_MS = Math.max(100, Number(process.env.TG_ALERT_DELAY_MS || 180000));
+const ADMIN_PUSH_GRACE_MS = Math.max(100, Number(process.env.ADMIN_PUSH_GRACE_MS || 5000));
+const ADMIN_ACTIVE_IDLE_MS = Math.max(5000, Number(process.env.ADMIN_ACTIVE_IDLE_MS || 180000));
 const DEFAULT_PUBLIC_BASE_URL = process.env.PUBLIC_BASE_URL || 'https://kefu.mewinyou.shop';
 const PORT = Number(process.env.PORT || 19999);
 let vapidPublicKey = '';
@@ -584,7 +586,50 @@ async function ensureConversationMetaForUser(email) {
 const clients = new Map(); // email -> Set<WebSocket>
 const activeConnections = new Set();
 const admins = new Set();
+const adminPresence = new Map(); // ws -> { activeEmail, visible, focused, lastActiveAt }
 const sendingTgAlerts = new Set();
+
+function getAdminViewState(targetEmail) {
+    const now = Date.now();
+    let anyVisibleApp = false;
+    for (const adminWs of admins) {
+        if (adminWs.readyState !== WebSocket.OPEN) continue;
+        const state = adminPresence.get(adminWs);
+        if (!state || !state.visible) continue;
+        const idleMs = now - (state.lastActiveAt || 0);
+        if (idleMs > ADMIN_ACTIVE_IDLE_MS) continue;
+        if (state.activeEmail && state.activeEmail === targetEmail) {
+            return 'viewing_chat';
+        }
+        anyVisibleApp = true;
+    }
+    return anyVisibleApp ? 'viewing_app' : 'away';
+}
+
+function scheduleAdminPushForMessage(messageId, targetEmail, pushTitle, content) {
+    const viewState = getAdminViewState(targetEmail);
+    if (viewState === 'viewing_chat') {
+        // Admin is actively viewing this exact conversation on web; suppress mobile push.
+        return;
+    }
+    if (viewState === 'viewing_app') {
+        // Admin has the web dashboard visible (e.g., list or another chat); wait briefly before pushing.
+        const timer = setTimeout(async () => {
+            try {
+                if (getAdminViewState(targetEmail) === 'viewing_chat') return;
+                const row = await dbGet(`SELECT is_read FROM messages WHERE id = ?`, [messageId]);
+                if (!row || row.is_read) return;
+                await notifyAdminPushForMessage(targetEmail, pushTitle, content);
+            } catch (err) {
+                console.error('Error in delayed admin push:', err);
+            }
+        }, ADMIN_PUSH_GRACE_MS);
+        if (typeof timer.unref === 'function') timer.unref();
+        return;
+    }
+    // No active admin web view -> push immediately to subscribed devices.
+    notifyAdminPushForMessage(targetEmail, pushTitle, content);
+}
 
 function broadcastToAdmins(payload) {
     const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
@@ -1477,6 +1522,12 @@ wss.on('connection', (ws, req) => {
                 }
                 isAdmin = true;
                 admins.add(ws);
+                adminPresence.set(ws, {
+                    activeEmail: null,
+                    visible: true,
+                    focused: true,
+                    lastActiveAt: Date.now()
+                });
                 ws.send(JSON.stringify({ type: 'auth_ok', role: 'admin' }));
             } else if (data.role === 'user') {
                 try {
@@ -1535,9 +1586,10 @@ wss.on('connection', (ws, req) => {
                         recreated
                     });
 
-                    // Send immediate Web Push to subscribed admin devices (works in background/closed browser).
+                    // Smart Web Push: suppress if admin is actively viewing this chat on web,
+                    // wait brief grace window if web dashboard is visible, or push immediately if away.
                     const pushTitle = (userMeta?.remark || userMeta?.display_name || targetEmail).trim();
-                    notifyAdminPushForMessage(targetEmail, pushTitle, content);
+                    scheduleAdminPushForMessage(inserted.lastID, targetEmail, pushTitle, content);
 
                     // Notify Telegram only if unseen for 3 full minutes.
                     scheduleDelayedTelegramAlert(inserted.lastID, baseUrl);
@@ -1567,6 +1619,16 @@ wss.on('connection', (ws, req) => {
             } catch (err) {
                 console.error('WS message handling error:', err);
             }
+        } else if (data.type === 'admin_presence') {
+            if (isAdmin) {
+                const idleMs = Math.max(0, Number(data.idleMs || 0));
+                adminPresence.set(ws, {
+                    activeEmail: data.activeEmail ? String(data.activeEmail) : null,
+                    visible: Boolean(data.visible),
+                    focused: Boolean(data.focused),
+                    lastActiveAt: Date.now() - idleMs
+                });
+            }
         } else if (data.type === 'read_receipt') {
             if (currentEmail) {
                 try {
@@ -1583,6 +1645,7 @@ wss.on('connection', (ws, req) => {
         activeConnections.delete(ws);
         if (isAdmin) {
             admins.delete(ws);
+            adminPresence.delete(ws);
         } else if (currentEmail && clients.has(currentEmail)) {
             clients.get(currentEmail).delete(ws);
             if (clients.get(currentEmail).size === 0) {

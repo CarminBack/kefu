@@ -1931,7 +1931,7 @@
                                 <polyline points="21 15 16 10 5 21"></polyline>
                             </svg>
                         </button>
-                        <textarea id="msg-input" rows="1" placeholder="输入回复内容，Enter 发送，Shift+Enter 换行..."></textarea>
+                        <textarea id="msg-input" rows="1" placeholder="输入回复内容"></textarea>
                         <button class="composer-icon-btn send-btn" onclick="sendMessage()" title="发送">
                             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                                 <line x1="22" y1="2" x2="11" y2="13"></line>
@@ -2104,7 +2104,42 @@
             }
         });
 
-        document.addEventListener('visibilitychange', updateAlertButton);
+        let lastUserInteractionAt = Date.now();
+        let lastInteractionReportAt = 0;
+
+        function recordUserInteraction() {
+            lastUserInteractionAt = Date.now();
+            if (lastUserInteractionAt - lastInteractionReportAt > 10000) {
+                lastInteractionReportAt = lastUserInteractionAt;
+                sendAdminPresence();
+            }
+        }
+
+        ['pointerdown', 'keydown', 'touchstart', 'mousemove'].forEach(evt => {
+            document.addEventListener(evt, recordUserInteraction, { capture: true, passive: true });
+        });
+
+        function sendAdminPresence() {
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+            ws.send(JSON.stringify({
+                type: 'admin_presence',
+                activeEmail: activeUser || null,
+                visible: document.visibilityState === 'visible',
+                focused: document.hasFocus(),
+                idleMs: Math.max(0, Date.now() - lastUserInteractionAt)
+            }));
+        }
+
+        document.addEventListener('visibilitychange', () => {
+            updateAlertButton();
+            if (document.visibilityState === 'visible') lastUserInteractionAt = Date.now();
+            sendAdminPresence();
+        });
+        window.addEventListener('focus', () => {
+            lastUserInteractionAt = Date.now();
+            sendAdminPresence();
+        });
+        window.addEventListener('blur', sendAdminPresence);
 
         function autoResizeComposer() {
             msgInput.style.height = 'auto';
@@ -2962,6 +2997,8 @@
 
             syncActiveChatHeaderAndInspector(user);
             renderUserList();
+            lastUserInteractionAt = Date.now();
+            sendAdminPresence();
 
             const token = ++historyLoadToken;
             msgContainer.innerHTML = '';
@@ -3010,11 +3047,13 @@
                 document.getElementById('chat-workspace').classList.remove('active');
                 document.getElementById('inspector-pane').classList.remove('has-user');
             }
+            sendAdminPresence();
             loadUsers();
         }
 
         function clearActiveChat() {
             activeUser = null;
+            sendAdminPresence();
             clearReplyTarget();
             closeInspectorDrawer();
             appShell.classList.remove('mobile-chat-open');
@@ -3247,6 +3286,11 @@
                     return;
                 }
 
+                if (data.type === 'auth_ok') {
+                    sendAdminPresence();
+                    return;
+                }
+
                 if (data.type === 'conversation_created' && data.user) {
                     upsertUser(data.user);
                     return;
@@ -3357,6 +3401,7 @@
         setInterval(() => {
             if (ws && ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({ type: 'ping' }));
+                sendAdminPresence();
             }
         }, 15000);
 
